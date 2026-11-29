@@ -274,6 +274,7 @@ export class BlockHost {
 			return -EIO;
 		}).then((status) => {
 			this.inflight--;
+			if (this.k.disposed) return; // the kernel and its memory are gone (Kernel.dispose)
 			this.k.dv().setInt32(p + REQ_STATUS, status, true);
 			this.done.push(BigInt(p));
 			this.raise();

@@ -45,11 +45,11 @@ import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
-import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, liveSnapshotMemory, restoreSnapshotMemory, snapshotMemoryBytes, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, never, stackDropped } from "./wasi.ts";
+import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -85,6 +85,7 @@ interface SnapshotWaiter {
 	commit?: SnapshotOptions["commit"];
 	commitTimeoutMs: number;
 	hold?: SnapshotOptions["hold"];
+	liveMemory?: boolean;
 }
 
 /**
@@ -817,6 +818,64 @@ export class Kernel {
 		this.wake(); // an idle wait sees the exit and stays parked
 	}
 
+	/** Rejects of the promises that park suspended stacks of an ended kernel (park()), for dispose(). */
+	#parked = new Set<(e: unknown) => void>();
+	/** dispose() was called: the kernel's stacks are unwound and its memory let go. */
+	disposed = false;
+
+	/**
+	 * Park a JSPI-suspended stack of an ended kernel for good: a promise that
+	 * never settles, unless dispose() unwinds it (then it rejects with
+	 * STACK_DROPPED, which runs no kernel code). After dispose(), a stack that
+	 * reaches a suspension point unwinds at once.
+	 */
+	park(): Promise<never> {
+		if (this.disposed) return stackDropped();
+		return new Promise<never>((_, reject) => { this.#parked.add(reject); });
+	}
+
+	/** park() for a suspension whose promise is already made: its reject. */
+	parkWith(reject: (e: unknown) => void): void {
+		if (this.disposed) reject(STACK_DROPPED);
+		else this.#parked.add(reject);
+	}
+
+	/**
+	 * Stop the kernel (if it runs) and free it: every suspended stack (the
+	 * running task's, each parked task's, a held snapshot point's) unwinds
+	 * with STACK_DROPPED, no kernel code runs again, and the kernel lets go of
+	 * its memory, instance and disks, so a host that drops its references gets
+	 * the guest's RAM back at the next garbage collection instead of keeping
+	 * it for the life of the isolate (a stopped kernel used to stay parked,
+	 * with its memory, for good). Safe to call more than once. Nothing may be
+	 * asked of the kernel afterwards (exited still settles as before).
+	 */
+	dispose(res: Partial<ExitResult> = {}): void {
+		if (!this.result) this.stop({ reason: "disposed", ...res });
+		if (this.disposed) return;
+		this.disposed = true;
+		// An idle wait in progress sees the exit and parks itself (parkWith), unwound below.
+		this.wake();
+		for (const reject of this.#parked) reject(STACK_DROPPED);
+		this.#parked.clear();
+		for (const task of [...this.resumers.keys()]) dropStack(this.resumers, task);
+		this.input = [];
+		this.netRx = [];
+		for (const c of this.secondaries) c.terminate();
+		this.secondaries = [];
+		// The guest's RAM: anything still reachable (a late timer, a host's
+		// reference) sees an empty memory from here on, not the old one.
+		const pages = 0;
+		this.memory = this.memory64
+			? new WebAssembly.Memory({ initial: BigInt(pages), maximum: BigInt(pages), address: "i64" } as unknown as WebAssembly.MemoryDescriptor)
+			: new WebAssembly.Memory({ initial: pages, maximum: pages });
+		this.exports = undefined;
+		this.jit.attach({}); // its table and exported functions hold the instance, and so the memory
+		this.retFromFork = (() => Promise.reject(STACK_DROPPED)) as Kernel["retFromFork"];
+		if (this.wasi) { this.wasi.buf = null; this.wasi.dvCache = null; this.wasi.u8Cache = null; this.wasi.fds.clear(); }
+		this.block.done = [];
+	}
+
 	/** Feed console input (bytes or string). */
 	sendInput(data: Uint8Array | string): void {
 		const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -897,11 +956,12 @@ export class Kernel {
 	 * waits on for the caller's decision); a failed commit lets it go on
 	 * (SnapshotCommitError).
 	 */
-	snapshot({ stop = false, commit, commitTimeoutMs = SNAPSHOT_COMMIT_TIMEOUT_MS, hold, dropCaches = stop || !!commit }: SnapshotOptions = {}): Promise<KernelSnapshot> {
+	snapshot({ stop = false, commit, commitTimeoutMs = SNAPSHOT_COMMIT_TIMEOUT_MS, hold, dropCaches = stop || !!commit, liveMemory = false }: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.irqAddr === undefined || this.result) return Promise.reject(new Error("snapshot: the kernel is not running"));
 		if (this.snapshotWaiter || this.snapshotHeld) return Promise.reject(new Error("snapshot: one is in progress"));
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
+		if (liveMemory && !commit) return Promise.reject(new TypeError("snapshot: liveMemory needs commit"));
 		if (!this.exports?.kw_resume) return Promise.reject(new Error("snapshot: this kernel cannot resume one (no kw_resume)"));
 		// State only a device's host holds (virtio-gpu resources and 3D contexts) while a guest program
 		// runs: refused at once, as the snapshot point would, instead of after parking the guest (whose
@@ -915,7 +975,7 @@ export class Kernel {
 			if (why) return Promise.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${why}`));
 		}
 		const p = new Promise<KernelSnapshot>((resolve, reject) => (this.snapshotWaiter = {
-			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold,
+			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold, liveMemory: !!liveMemory,
 		}));
 		// Both bits at once: the kernel takes them together (one it does not know is ignored).
 		this.setIrqBits(1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0));
@@ -932,7 +992,9 @@ export class Kernel {
 		// Overwrites the data segments that instantiation applied; the
 		// kernel then enters at kw_resume, never at _start.
 		const end = this.exports._end;
-		restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
+		const usedEnd = end instanceof WebAssembly.Global ? Number(end.value) : undefined;
+		if (s.memorySource) s.memorySource.fill(this.u8(), usedEnd);
+		else restoreSnapshotMemory(this.u8(), s.memory, usedEnd);
 		// Requests raised before the snapshot are gone; a console of another
 		// size makes hvc_wasm read the new one.
 		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
@@ -1026,7 +1088,7 @@ export class Kernel {
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
 		const snap: KernelSnapshot = {
 			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
-			...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
+			...(w.liveMemory && w.commit ? liveSnapshotMemory : copySnapshotMemory)(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
 			monotonicMs: this.wasi.monotonicMs(),
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
 			devices: this.saveDevices(),
@@ -1075,6 +1137,7 @@ export class Kernel {
 			cancel();
 			if (!ac.signal.aborted) ac.abort(e);
 			this.#leaveHold(heldAt);
+			if (w.liveMemory) snap.memory = new Uint8Array(0);
 			const why = (e as Error)?.message ?? String(e);
 			w.reject(new SnapshotCommitError(`snapshot: not committed (${why}); ${this.result ? `the kernel has ended (${this.result.reason})` : "the kernel runs on"}`, { timedOut, cause: e }));
 			return 0;
@@ -1094,6 +1157,7 @@ export class Kernel {
 			}
 			if (how === "continue" && !this.result) {
 				this.#leaveHold(heldAt);
+				if (w.liveMemory) snap.memory = new Uint8Array(0);
 				w.resolve(snap);
 				return 0;
 			}
@@ -1102,7 +1166,7 @@ export class Kernel {
 		this.heldDurable = null;
 		this.stop({ reason: "stopped after a snapshot" });
 		w.resolve(snap);
-		return never();
+		return this.park();
 	}
 
 	/**
@@ -1156,7 +1220,7 @@ export class Kernel {
 			// (JSPI) Park prev, run next. Resolves with the task that later
 			// switches back to prev.
 			wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {
-				if (k.result) return never(); // exited or stopped: park for good
+				if (k.result) return k.park(); // exited or stopped: park for good
 				k.stats.switches++;
 				const parked = prevDead
 					? stackDropped()
@@ -1274,7 +1338,7 @@ export class Kernel {
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);
 		}
-		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
+		const memoryMiB = restore ? snapshotMemoryBytes(restore) / 1048576 : this.opts.memoryMiB ?? 2048;
 		const bundled = bundledBoot(module);
 		const initrd = restore ? null : this.opts.initrd === undefined ? bundled.initrd : this.opts.initrd;
 		const cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
@@ -1285,7 +1349,7 @@ export class Kernel {
 		this.sharedMemory = moduleIsSharedMemory(module);
 		if (restore) {
 			// No fallback sizes: the kernel sized RAM from this memory at boot.
-			this.memory = Kernel.newMemory(restore.memory.byteLength / 65536, this.memory64, this.sharedMemory);
+			this.memory = Kernel.newMemory(snapshotMemoryBytes(restore) / 65536, this.memory64, this.sharedMemory);
 			this.onStage("memory", { mib: memoryMiB, requestedMiB: memoryMiB, failures: [], memory64: this.memory64 });
 		} else {
 			this.memory = this.allocateMemory(memoryMiB, initrd?.length ?? 0);

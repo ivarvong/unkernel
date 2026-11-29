@@ -113,6 +113,11 @@ export interface KernelSnapshot {
 	 * snapshots from before them).
 	 */
 	ttys?: TtySessionSnapshot[];
+	/**
+	 * Instead of `memory` (then empty): a restore writes the memory straight
+	 * into the fresh instance's from this (streamedSnapshot()).
+	 */
+	memorySource?: SnapshotMemorySource;
 }
 
 /**
@@ -172,6 +177,15 @@ export interface SnapshotOptions {
 	 * at), false for one it runs on from. A kernel that cannot ignores it.
 	 */
 	dropCaches?: boolean;
+	/**
+	 * With `commit`: do not copy the memory. The snapshot's `memory` is the
+	 * live view of the kernel's memory, valid only while `commit` runs (and
+	 * a hold: every task is parked, nothing writes it); the free pages are
+	 * left out by the encoder (encodeSnapshotParts()) instead of the copy.
+	 * When the kernel goes on (a failed commit, a hold's "continue") the
+	 * snapshot's `memory` is emptied.
+	 */
+	liveMemory?: boolean;
 }
 
 /** How a snapshot({ commit, hold }) hold ends: the kernel goes on, or stops at the snapshot. */
@@ -492,4 +506,190 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
 	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
 		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
+}
+
+// --- Streaming (no-copy) snapshots ------------------------------------------
+//
+// A snapshot({ commit, liveMemory: true }) does not copy the machine's
+// memory: its `memory` is the live view of the kernel's memory, valid only
+// while commit() runs (every task is parked then, nothing writes it), and
+// the pages the kernel reported free are left out by the encoder instead of
+// by a copy. encodeSnapshotParts() writes the same bytes as encodeSnapshot()
+// in parts of at most `partBytes` from one reused buffer, so a store can take
+// a machine of any size for about one part of host memory.
+// streamedSnapshot() is the other side: a KernelSnapshot whose memory is
+// written straight from the stored parts into the fresh instance's memory
+// (memorySource), with no buffer of the machine's size in between.
+
+/** Free-page bitmaps of live snapshot memories (liveSnapshotMemory). */
+const liveFree = new WeakMap<Uint8Array, { free: Uint8Array; pages: number }>();
+
+/** A snapshot's memory as the live view (snapshot({ liveMemory })), with the free pages noted, not cleared. */
+export function liveSnapshotMemory(mem: Uint8Array, free: Uint8Array | null, bits: number): { memory: Uint8Array; freeBytes: number } {
+	const view = new Uint8Array(mem.buffer, mem.byteOffset, mem.byteLength);
+	if (!free || !bits) return { memory: view, freeBytes: 0 };
+	const pages = Math.min(bits, Math.floor(mem.byteLength / PAGE), free.length * 8);
+	const copy = free.slice(0, Math.ceil(pages / 8));
+	let n = 0;
+	for (let p = 0; p < pages; p++) if (copy[p >> 3]! & (1 << (p & 7))) n++;
+	liveFree.set(view, { free: copy, pages });
+	return { memory: view, freeBytes: n * PAGE };
+}
+
+/** Where a snapshot's memory comes from when it is not a buffer (streamedSnapshot). */
+export interface SnapshotMemorySource {
+	byteLength: number;
+	/** Write the memory into `dst` (a fresh instance's, of byteLength); everything below `dstUsedEnd` that the snapshot does not set is cleared. */
+	fill(dst: Uint8Array, dstUsedEnd?: number): void;
+}
+
+/** The memory size of a snapshot, whether it holds a buffer or a source. */
+export function snapshotMemoryBytes(s: KernelSnapshot): number {
+	const src = (s as KernelSnapshot & { memorySource?: SnapshotMemorySource }).memorySource;
+	return src ? src.byteLength : s.memory.byteLength;
+}
+
+/**
+ * The 64 KiB chunk `c` of `mem` as a snapshot holds it, into `scratch`: the
+ * free pages zeroed. Returns null if it is all zero (left out of the file).
+ */
+function maskedChunk(mem: Uint8Array, c: number, lf: { free: Uint8Array; pages: number } | undefined, scratch: Uint8Array): Uint8Array | null {
+	const off = c * CHUNK;
+	if (!lf) return isZero(mem, off) ? null : mem.subarray(off, off + CHUNK);
+	const p0 = off / PAGE, per = CHUNK / PAGE;
+	let freeHere = 0;
+	for (let i = 0; i < per; i++) {
+		const p = p0 + i;
+		if (p < lf.pages && lf.free[p >> 3]! & (1 << (p & 7))) freeHere |= 1 << i;
+	}
+	if (freeHere === 0) return isZero(mem, off) ? null : mem.subarray(off, off + CHUNK);
+	if (freeHere === (1 << per) - 1) return null;
+	scratch.set(mem.subarray(off, off + CHUNK));
+	for (let i = 0; i < per; i++) if (freeHere & (1 << i)) scratch.fill(0, i * PAGE, (i + 1) * PAGE);
+	return isZero(scratch, 0) ? null : scratch;
+}
+
+/**
+ * encodeSnapshot() in parts of at most `partBytes` (at least 64 KiB + 4),
+ * byte for byte the same file when concatenated. Each part is a view of one
+ * reused buffer: the consumer must store or copy it before asking for the
+ * next. Reads the memory twice (to count its chunks for the header, then to
+ * write them) and holds no copy of it.
+ */
+export function* encodeSnapshotParts(s: KernelSnapshot, partBytes = 1 << 20): Generator<Uint8Array> {
+	const mem = s.memory;
+	if (mem.byteLength % CHUNK || mem.byteOffset % 4) throw new Error("snapshot memory must be whole 64 KiB pages");
+	const lf = liveFree.get(mem);
+	const known = lf ? undefined : usedOf(mem);
+	const scratch = new Uint8Array(CHUNK);
+	const n = mem.byteLength / CHUNK;
+	const present = new Uint8Array(n);
+	let count = 0;
+	for (let c = 0; c < n; c++) if ((!known || known[c]) && maskedChunk(mem, c, lf, scratch)) { present[c] = 1; count++; }
+	const header = encoder.encode(JSON.stringify({
+		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: mem.byteLength,
+		freeBytes: s.freeBytes ?? 0, monotonicMs: s.monotonicMs, consoleSize: s.consoleSize, inputBytes: s.input.length, chunks: count,
+		disks: s.disks, devices: s.devices, ...(s.ttys?.length ? { ttys: s.ttys } : {}),
+	}));
+	const buf = new Uint8Array(Math.max(partBytes, CHUNK + 4));
+	let p = 0;
+	// Copy `bytes` into the part buffer, handing out each full part.
+	function* put(bytes: Uint8Array): Generator<Uint8Array> {
+		let i = 0;
+		while (i < bytes.length) {
+			const k = Math.min(bytes.length - i, buf.length - p);
+			buf.set(bytes.subarray(i, i + k), p);
+			p += k;
+			i += k;
+			if (p === buf.length) { yield buf; p = 0; }
+		}
+	}
+	const head = new Uint8Array(MAGIC.length + 4);
+	head.set(encoder.encode(MAGIC));
+	new DataView(head.buffer).setUint32(MAGIC.length, header.length, true);
+	yield* put(head);
+	yield* put(header);
+	yield* put(s.input);
+	const idx = new Uint8Array(4), idv = new DataView(idx.buffer);
+	for (let c = 0; c < n; c++) {
+		if (!present[c]) continue;
+		const bytes = maskedChunk(mem, c, lf, scratch)!;
+		idv.setUint32(0, c, true);
+		yield* put(idx);
+		yield* put(bytes);
+	}
+	if (p) yield buf.subarray(0, p);
+}
+
+/** Reads a byte stream given as parts (rows of a store). */
+class PartReader {
+	#it: Iterator<Uint8Array>;
+	#cur: Uint8Array = new Uint8Array(0);
+	#pos = 0;
+	constructor(parts: Iterable<Uint8Array>) { this.#it = parts[Symbol.iterator](); }
+	/** Copy the next `n` bytes into `dst` at `at`. */
+	readInto(dst: Uint8Array, at: number, n: number): void {
+		while (n > 0) {
+			if (this.#pos === this.#cur.length) {
+				const r = this.#it.next();
+				if (r.done) throw new Error("snapshot: the stored file ends early");
+				this.#cur = r.value;
+				this.#pos = 0;
+				continue;
+			}
+			const k = Math.min(n, this.#cur.length - this.#pos);
+			dst.set(this.#cur.subarray(this.#pos, this.#pos + k), at);
+			this.#pos += k;
+			at += k;
+			n -= k;
+		}
+	}
+	read(n: number): Uint8Array {
+		const out = new Uint8Array(n);
+		this.readInto(out, 0, n);
+		return out;
+	}
+	close(): void { this.#it.return?.(); }
+}
+
+/** Read a file's header up to the memory chunks; the reader is then at the first chunk. */
+function readHeader(r: PartReader): { h: Record<string, any>; input: Uint8Array } {
+	if (decoder.decode(r.read(MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
+	const hlen = new DataView(r.read(4).buffer).getUint32(0, true);
+	const h = JSON.parse(decoder.decode(r.read(hlen)));
+	if (h.version !== 1) throw new Error(`unsupported snapshot version ${h.version}`);
+	return { h, input: r.read(h.inputBytes) };
+}
+
+/**
+ * A snapshot read from stored parts (encodeSnapshot's or
+ * encodeSnapshotParts' file) without a buffer of its memory: `parts()` is
+ * called once now for the header and once at the restore, whose memory
+ * the chunks are copied into directly (KernelSnapshot.memorySource).
+ * `memory` is empty.
+ */
+export function streamedSnapshot(parts: () => Iterable<Uint8Array>): KernelSnapshot & { memorySource: SnapshotMemorySource } {
+	const r0 = new PartReader(parts());
+	const { h, input } = readHeader(r0);
+	r0.close();
+	const memorySource: SnapshotMemorySource = {
+		byteLength: h.memoryBytes,
+		fill(dst: Uint8Array, dstUsedEnd = dst.byteLength) {
+			if (dst.byteLength !== h.memoryBytes) throw new Error("snapshot: the memory is not the snapshot's size");
+			// What instantiation put below the image's end goes; the chunks then overwrite their part of it.
+			dst.fill(0, 0, Math.min(dstUsedEnd, dst.byteLength));
+			const r = new PartReader(parts());
+			readHeader(r);
+			const idx = new Uint8Array(4), idv = new DataView(idx.buffer);
+			for (let i = 0; i < h.chunks; i++) {
+				r.readInto(idx, 0, 4);
+				r.readInto(dst, idv.getUint32(0, true) * CHUNK, CHUNK);
+			}
+			r.close();
+		},
+	};
+	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
+	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory: new Uint8Array(0), freeBytes: h.freeBytes ?? 0,
+		monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input, disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {},
+		...(ttys.length ? { ttys } : {}), memorySource };
 }

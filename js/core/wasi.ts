@@ -491,7 +491,7 @@ export class WasiHost {
 			// (console input, a network frame, a block completion: Kernel.wake)
 			// ends the wait early, possibly with no event at all.
 			poll_oneoff: new WebAssembly.Suspending((inp: number, out: number, nsubs: number, nevents: number) => {
-				if (k.result) return never();
+				if (k.result) return k.park();
 				if (!nsubs) return ERRNO.INVAL;
 				const subs = w.subscriptions(inp, nsubs);
 				const now = w.ready(subs);
@@ -508,7 +508,7 @@ export class WasiHost {
 				let wait = Infinity;
 				for (const s of subs)
 					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
-				return new Promise<number>((resolve) => {
+				return new Promise<number>((resolve, reject) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
 					let settled = false;
 					const done = () => {
@@ -517,7 +517,7 @@ export class WasiHost {
 						if (timer !== null) clearTimeout(timer);
 						k.idleWake = null;
 						k.poller?.awake();
-						if (k.result) return; // stopped while idle: stay parked
+						if (k.result) return k.parkWith(reject); // stopped while idle: stay parked (dispose() unwinds it)
 						w.writeEvents(out, nevents, w.ready(subs));
 						resolve(ERRNO.SUCCESS);
 					};
@@ -530,14 +530,14 @@ export class WasiHost {
 			}),
 			// (JSPI) Let the event loop run while user code is busy.
 			sched_yield: new WebAssembly.Suspending(() => {
-				if (k.result) return never();
+				if (k.result) return k.park();
 				k.stats.yields++;
-				return yieldToEventLoop().then(() => (k.result ? never() : ERRNO.SUCCESS));
+				return yieldToEventLoop().then(() => (k.result ? k.park() : ERRNO.SUCCESS));
 			}),
 			// (JSPI) Parks the kernel forever: nothing may run after it.
 			proc_exit: new WebAssembly.Suspending((code: number) => {
 				w.exit(code);
-				return never();
+				return k.park();
 			}),
 		};
 	}

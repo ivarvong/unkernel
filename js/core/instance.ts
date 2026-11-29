@@ -1044,6 +1044,18 @@ export class KernelInstance implements KernelHandle {
 		return this.exited;
 	}
 
+	/**
+	 * Stop the kernel if it still runs, then free it (Kernel.dispose): its
+	 * suspended stacks unwind and it lets go of the guest's memory, so a host
+	 * that boots one kernel after another in the same process (a Durable
+	 * Object isolate) does not keep every old kernel's RAM. Resolves with the
+	 * exit, as stop() does. Nothing may be asked of the instance afterwards.
+	 */
+	dispose(res: { code?: number; reason?: string } = {}): Promise<ExitResult> {
+		this.kernel.dispose(res);
+		return this.exited;
+	}
+
 	stats(): InstanceStats {
 		const k = this.kernel;
 		return {
