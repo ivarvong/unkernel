@@ -1,5 +1,14 @@
 <h1 align="center"><img alt="unkernel" src="assets/logo-wordmark.svg" width="400"></h1>
 
+> **This is a fork** of [pithings/unkernel](https://github.com/pithings/unkernel) (by Pooya Parsa), used by
+> [unkernel-worker](https://github.com/ivarvong/unkernel-worker), which runs it inside Durable Objects on Cloudflare
+> Workers. It is a personal project, not affiliated with the upstream project or with Cloudflare. It is upstream
+> `main` at `6bde669` (2026-11-29) plus six commits: a workerd idle-wake fix, bounds checks on guest-supplied
+> lengths, `Kernel.dispose()` and streamed snapshots, a guest clock and yield hooks for hosts whose clock stands
+> still, swap (zswap, zram) in `kw_defconfig`, and kwtel (forced telemetry, with exact user stacks from a kwemu
+> shadow call stack; `kernel/patches/linux/wasm-kwtel-forced-telemetry-for-the-host.patch`). Licenses are
+> upstream's: GPL-2.0 for the kernel and its patches, MIT for the JavaScript (LICENSE, LICENSE-MIT).
+
 **A real Linux kernel, compiled to WebAssembly. It boots to a shell in less than a second.**
 
 <p align="center">
