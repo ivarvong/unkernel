@@ -88,6 +88,74 @@ export function dropStack(resumers: Map<bigint, (task: bigint) => void>, task: b
 	(resume as (v: unknown) => void)(stackDropped());
 }
 
+/**
+ * The guest's monotonic clock, where the host's may stand still while code
+ * runs. In workerd (Cloudflare Workers) performance.now() and Date.now()
+ * move only at I/O (a Spectre mitigation): a CPU-bound guest saw its clock
+ * stop, its timers never expired, and the kernel, which yields to the event
+ * loop only once its clock has moved 20 ms (KW_YIELD_NS), never let the
+ * host run. With `minStepMs` > 0 every guest read moves the clock at least
+ * that far past the previous one, and never behind performance.now(); once
+ * the host clock jumps ahead (at the next I/O) it takes over again, so the
+ * lead is absorbed and sleeps stay in step with real time. 0 (the default)
+ * is performance.now() as it is.
+ *
+ * It also counts what a host needs to estimate the CPU a busy guest used
+ * (wall time outside idle waits) and to see what the clocks did. One per
+ * process: unkernel runs one kernel per isolate where it is turned on.
+ */
+export const vclock = {
+	minStepMs: 0,
+	/** Last value given to the guest (ms, before monoOffset). */
+	last: 0,
+	reads: 0,
+	/** Reads that saw performance.now() differ from the read before. */
+	realMoves: 0,
+	lastReal: -1,
+	/** Largest lead of the guest clock over performance.now() (ms). */
+	maxLeadMs: 0,
+	/** In an idle wait (poll_oneoff), since `idleSince` (Date.now()). */
+	idle: false,
+	idleSince: 0,
+	/** Wall time (Date.now()) spent in idle waits, and their number. */
+	idleWallMs: 0,
+	idleWaits: 0,
+	enterIdle(): void {
+		if (this.idle) return;
+		this.idle = true;
+		this.idleSince = Date.now();
+		this.idleWaits++;
+	},
+	leaveIdle(): void {
+		if (!this.idle) return;
+		this.idle = false;
+		this.idleWallMs += Date.now() - this.idleSince;
+	},
+	/** idleWallMs including a wait in progress. */
+	idleNow(): number {
+		return this.idleWallMs + (this.idle ? Date.now() - this.idleSince : 0);
+	},
+	reset(): void {
+		Object.assign(this, { last: 0, reads: 0, realMoves: 0, lastReal: -1, maxLeadMs: 0, idleWallMs: 0, idleWaits: 0, idleSince: Date.now() });
+	},
+};
+
+/** performance.now() for the guest's monotonic clock, through vclock (ms, before monoOffset). */
+export function guestNowMs(): number {
+	const v = vclock;
+	const real = performance.now();
+	v.reads++;
+	if (starve.onReads && v.reads % starve.readsEvery === 0) starve.onReads(v.reads, real);
+	if (real !== v.lastReal) {
+		v.realMoves++;
+		v.lastReal = real;
+	}
+	if (!(v.minStepMs > 0)) return real;
+	const t = Math.max(v.last + v.minStepMs, real);
+	if (t - real > v.maxLeadMs) v.maxLeadMs = t - real;
+	return (v.last = t);
+}
+
 export function nowNs(): bigint {
 	return BigInt(Math.round(performance.now() * 1e6));
 }
@@ -131,7 +199,78 @@ let yieldChannel: MessageChannel | undefined;
 /** Waiting yields, oldest first: one message, so one task, each (as with a channel per yield). */
 const yieldWaiters: (() => void)[] = [];
 
+let workerd: boolean | undefined;
+let workerdYields = 0;
+const WORKERD_IO_EVERY = 4;
+function isWorkerd(): boolean {
+	return (workerd ??= (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === "Cloudflare-Workers");
+}
+
+/**
+ * Host work the guest should wait for at its next yield (a Durable Object's storage.sync()):
+ * while `pending` is set, a yielding kernel waits for it instead of running on. In workerd a
+ * CPU-bound guest otherwise starves the confirmation of its own disk writes (3-4 s per
+ * sync, then "storage operation exceeded timeout" resets).
+ */
+export const yieldGate = {
+	pending: null as Promise<unknown> | null,
+	waits: 0,
+	waitedMs: 0,
+	/** Hold the guest's next yields until p settles. */
+	hold(p: Promise<unknown>): void {
+		const prev = this.pending;
+		const all: Promise<unknown> = prev ? Promise.all([prev, p]) : p;
+		const mine = all.then(() => {}, () => {});
+		this.pending = mine;
+		void mine.then(() => { if (this.pending === mine) this.pending = null; });
+	},
+};
+
+/**
+ * Diagnostics for a host that suspects the guest starves its event loop: `turns` is bumped by the
+ * host's own timer; each guest suspension point counts by kind, and after `every` of them with no
+ * new host turn, onStarve() is called with the counts (once per `every`).
+ */
+type StarveKind = "yield" | "yieldGated" | "pollReady" | "pollPoller" | "idleTimer" | "idleWake";
+export const starve: {
+	turns: number; seen: number; since: number; every: number; kinds: Record<StarveKind, number>;
+	onStarve: null | ((s: { since: number; kinds: Record<string, number> }) => void); note(kind: StarveKind): void;
+	/**
+	 * Every `readsEvery` guest clock reads (guestNowMs), with performance.now(): the one thing that
+	 * keeps happening while workerd's clock stands still (it moves only while the isolate waits on I/O,
+	 * so a CPU-bound guest that yields only to timers freezes it: Date.now, performance.now, and with
+	 * them every host timer). A host uses it to start real I/O (store.ts ioPulse).
+	 */
+	onReads?: null | ((reads: number, real: number) => void);
+	readsEvery: number;
+} = {
+	turns: 0, seen: 0, since: 0, every: 20000, readsEvery: 50000,
+	kinds: { yield: 0, yieldGated: 0, pollReady: 0, pollPoller: 0, idleTimer: 0, idleWake: 0 },
+	onStarve: null,
+	note(kind: StarveKind): void {
+		this.kinds[kind]++;
+		if (this.turns !== this.seen) { this.seen = this.turns; this.since = 0; return; }
+		if (++this.since % this.every === 0) this.onStarve?.({ since: this.since, kinds: { ...this.kinds } });
+	},
+};
+
 export function yieldToEventLoop(): Promise<void> {
+	const g = yieldGate.pending;
+	if (g) {
+		yieldGate.waits++;
+		const t = Date.now();
+		return g.then(() => { yieldGate.waitedMs += Date.now() - t; });
+	}
+	// workerd (Cloudflare Workers): a setImmediate turn did not let timers and I/O completions
+	// run. With a CPU-bound guest yielding ~4 times a second a 1 s timer fired 1-9 s late, and a
+	// pending storage operation of a Durable Object timed out ("storage operation exceeded
+	// timeout", the object reset ~50 s into node tests). A timer turn services both.
+	// But a timer due now never lets workerd's event loop go idle, so it does not poll for I/O
+	// either: a guest that computes and yields only this way left the host's 1 s timer unfired
+	// for 26-48 s and its storage writes unconfirmed until the object was reset ("storage operation
+	// exceeded timeout"). Every WORKERD_IO_EVERY-th yield waits 1 ms instead, a timer in the future,
+	// for which the loop goes idle and polls I/O (and its clock moves).
+	if (isWorkerd()) return new Promise((r) => setTimeout(r, ++workerdYields % WORKERD_IO_EVERY ? 0 : 1));
 	if (typeof setImmediate === "function") return new Promise((r) => setImmediate(r));
 	if (!yieldChannel) {
 		const ch = new MessageChannel();
@@ -188,7 +327,7 @@ export class WasiHost {
 	dvCache: DataView | null;
 	u8Cache: Uint8Array<ArrayBuffer> | null;
 	/**
-	 * Added to performance.now() for the guest's monotonic clock (ms): a
+	 * Added to guestNowMs() for the guest's monotonic clock (ms): a
 	 * restored snapshot continues from the value it was saved at.
 	 */
 	monoOffset = 0;
@@ -213,7 +352,7 @@ export class WasiHost {
 
 	/** The guest's monotonic clock (ms). */
 	monotonicMs(): number {
-		return performance.now() + this.monoOffset;
+		return guestNowMs() + this.monoOffset;
 	}
 
 	clockNs(id: number): bigint {
@@ -384,7 +523,7 @@ export class WasiHost {
 				// Worker mode's shared transport looks for input and frame requests here.
 				const p = k.poller;
 				if (p !== null) p.poll();
-				const ns = Math.round((performance.now() + w.monoOffset) * 1e6);
+				const ns = Math.round((guestNowMs() + w.monoOffset) * 1e6);
 				dv.setUint32(time, ns >>> 0, true);
 				dv.setUint32(time + 4, Math.floor(ns / 4294967296), true);
 				return ERRNO.SUCCESS;
@@ -496,11 +635,13 @@ export class WasiHost {
 				const subs = w.subscriptions(inp, nsubs);
 				const now = w.ready(subs);
 				if (now.length) {
+					starve.note("pollReady");
 					w.writeEvents(out, nevents, now);
 					return ERRNO.SUCCESS;
 				}
 				// Events that arrived through a poller: handled, so do not wait (maybe no event at all, as after a wake).
 				if (k.poller?.idle()) {
+					starve.note("pollPoller");
 					w.writeEvents(out, nevents, w.ready(subs));
 					return ERRNO.SUCCESS;
 				}
@@ -511,18 +652,21 @@ export class WasiHost {
 				return new Promise<number>((resolve, reject) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
 					let settled = false;
-					const done = () => {
+					const done = (byTimer?: unknown) => {
 						if (settled) return;
 						settled = true;
+						starve.note(byTimer === true ? "idleTimer" : "idleWake");
 						if (timer !== null) clearTimeout(timer);
 						k.idleWake = null;
+						vclock.leaveIdle();
 						k.poller?.awake();
 						if (k.result) return k.parkWith(reject); // stopped while idle: stay parked (dispose() unwinds it)
 						w.writeEvents(out, nevents, w.ready(subs));
 						resolve(ERRNO.SUCCESS);
 					};
 					k.idleWake = done;
-					if (wait !== Infinity) timer = setTimeout(done, Math.max(0, wait));
+					vclock.enterIdle();
+					if (wait !== Infinity) timer = setTimeout(() => done(true), Math.max(0, wait));
 					if (wait >= 1 && wait < SHORT_WAIT_MS) shortWait(done, wait);
 					// SMP: an IPI from another CPU (a change of wasm_host_irqs).
 					k.watchIrqWord(done, wait === Infinity ? 60000 : Math.max(0, wait));
@@ -532,6 +676,7 @@ export class WasiHost {
 			sched_yield: new WebAssembly.Suspending(() => {
 				if (k.result) return k.park();
 				k.stats.yields++;
+				starve.note(yieldGate.pending ? "yieldGated" : "yield");
 				return yieldToEventLoop().then(() => (k.result ? k.park() : ERRNO.SUCCESS));
 			}),
 			// (JSPI) Parks the kernel forever: nothing may run after it.

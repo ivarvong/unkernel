@@ -49,7 +49,7 @@ import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awa
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
+import { STACK_DROPPED, WasiHost, dropStack, guestNowMs, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -1000,7 +1000,7 @@ export class Kernel {
 		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
 		this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
 		if (!this.consoleSize) this.consoleSize = s.consoleSize;
-		this.wasi.monoOffset = s.monotonicMs - performance.now();
+		this.wasi.monoOffset = s.monotonicMs - guestNowMs();
 		this.restoreDevices(s.devices ?? {});
 	}
 
