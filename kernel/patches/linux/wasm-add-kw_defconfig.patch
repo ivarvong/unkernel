@@ -17,7 +17,7 @@ namespaces, seccomp filters, fanotify, autofs), the file systems of the
 root (ext4, erofs with zstd, overlayfs, 9p over a file descriptor, FUSE),
 read-only images (squashfs with all its compressors, erofs with
 microLZMA), other systems' disk images (FAT, exFAT, iso9660 with Joliet
-and zisofs),
+and zisofs), swap (to a file, with zswap in front, or to zram; lz4),
 Docker's IPv4 bridge (BRIDGE, and nf_tables with the xtables
 compatibility layer for iptables-nft's filter, conntrack and NAT rules;
 the netdev hooks, SCTP tracking and IGMP snooping that come with them by
@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 270 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_defconfig  | 278 ++++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config |   4 +
- 2 files changed, 274 insertions(+)
+ 2 files changed, 282 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,278 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -85,7 +85,15 @@ new file mode 100644
 +# CONFIG_BPF_SYSCALL is not set
 +# ELF core dumps, their notes from the ptrace regsets (gdb prog core)
 +CONFIG_COREDUMP=y
-+# CONFIG_SWAP is not set
++# Swap to a file on the data disk with zswap (lz4) in front, or to zram: for a
++# host with little memory for the guest (a Durable Object isolate holds 128 MB)
++CONFIG_SWAP=y
++CONFIG_ZSWAP=y
++CONFIG_ZSWAP_COMPRESSOR_DEFAULT_LZ4=y
++CONFIG_CRYPTO_LZ4=y
++CONFIG_ZRAM=y
++CONFIG_ZRAM_BACKEND_LZ4=y
++CONFIG_ZRAM_DEF_COMP_LZ4=y
 +# CONFIG_COMPAT_BRK is not set
 +# CONFIG_MODULES is not set
 +CONFIG_SECCOMP=y
