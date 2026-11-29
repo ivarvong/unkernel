@@ -156,6 +156,17 @@ export function guestNowMs(): number {
 	return (v.last = t);
 }
 
+/**
+ * The guest's monotonic clock as it stands (ms, before monoOffset), for the
+ * kernel's telemetry (telemetry.ts): not a read, so it neither counts as
+ * one nor moves the clock (minStepMs) as guestNowMs() does.
+ */
+export function guestPeekMs(): number {
+	const v = vclock;
+	const real = performance.now();
+	return v.minStepMs > 0 ? Math.max(v.last, real) : real;
+}
+
 export function nowNs(): bigint {
 	return BigInt(Math.round(performance.now() * 1e6));
 }

@@ -18,6 +18,7 @@ const c = @import("common.zig");
 const ops = @import("ops.zig");
 const decode = @import("decode.zig");
 const tier = @import("tier.zig");
+const tel = @import("tel.zig");
 const kwemu = @import("../emu/kwemu.zig");
 const Op = ops.Op;
 const H = ops.H;
@@ -609,6 +610,7 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         .b_f => return .cont,
         .bl_f => {
             x[30] = (imm & ~@as(u64, 0xfff)) +% ((w >> 32) & 0xffff);
+            if (fld(w, 7) != 0) tel.push(cpu, x[30], x[31]);
             return .cont;
         },
         .b => {
@@ -618,16 +620,20 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         .bl => {
             x[30] = end_pc;
             x[ops.zr] = imm;
+            if (fld(w, 7) != 0) tel.push(cpu, end_pc, x[31]);
             return .done;
         },
         .br => {
-            x[ops.zr] = slot(x, w, 2).*;
+            const t = slot(x, w, 2).*;
+            x[ops.zr] = t;
+            if (fld(w, 7) != 0) tel.pop(cpu, t, x[31]);
             return .done;
         },
         .blr => {
             const t = slot(x, w, 2).*;
             x[30] = end_pc;
             x[ops.zr] = t;
+            if (fld(w, 7) != 0) tel.push(cpu, end_pc, x[31]);
             return .done;
         },
         .goto => {

@@ -643,7 +643,7 @@ export function formatProfile(r: ProfileReport, top = 15): string {
 export type ProfileFileReader = (path: string) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
 
 /** An ELF file's code as symbolizeProfile() needs it. */
-interface ElfSyms {
+export interface ElfSyms {
 	/** PT_LOAD segments: file offset range and its virtual address. */
 	loads: { off: number; size: number; vaddr: number }[];
 	/** Function symbols by address. */
@@ -653,7 +653,7 @@ interface ElfSyms {
 }
 
 /** The function symbols (.symtab, else .dynsym) and PT_LOAD segments of a 64-bit little-endian ELF file, or undefined. */
-function readElfSymbols(b: Uint8Array): ElfSyms | undefined {
+export function readElfSymbols(b: Uint8Array): ElfSyms | undefined {
 	if (b.length < 64 || b[0] !== 0x7f || b[1] !== 0x45 || b[2] !== 0x4c || b[3] !== 0x46 || b[4] !== 2 || b[5] !== 1) return undefined;
 	const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
 	const n64 = (o: number): number => Number(dv.getBigUint64(o, true));
@@ -698,7 +698,7 @@ function readElfSymbols(b: Uint8Array): ElfSyms | undefined {
 }
 
 /** The symbol at file offset `off` of an ELF file, as name+0xdelta ("?" beyond a sized symbol's end). */
-function symbolAt(e: ElfSyms, off: number): string | undefined {
+export function symbolAt(e: ElfSyms, off: number): string | undefined {
 	const seg = e.loads.find((l) => off >= l.off && off < l.off + l.size);
 	if (!seg) return undefined;
 	const va = off - seg.off + seg.vaddr;

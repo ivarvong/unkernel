@@ -38,6 +38,7 @@ import { ConsoleOrder, type CpuEndpoint, type CpuInit, type CpuMessage } from ".
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
+import { Telemetry, type TelemetryOptions } from "./telemetry.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
@@ -49,7 +50,7 @@ import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awa
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, guestNowMs, stackDropped } from "./wasi.ts";
+import { STACK_DROPPED, WasiHost, dropStack, guestNowMs, guestPeekMs, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -275,6 +276,8 @@ export interface KernelConfig {
 	flushOutput?: () => void;
 	/** Sample guest pcs (profile.ts): time samples need spawnSampler and a shared memory. */
 	profile?: ProfileOptions;
+	/** Forced telemetry (telemetry.ts): armed at boot; not for a restored snapshot. */
+	telemetry?: TelemetryOptions;
 	/** Start the time sampler's thread (Platform.spawnSampler). */
 	spawnSampler?: (init: SamplerInit) => SamplerHandle;
 }
@@ -461,6 +464,10 @@ export class Kernel {
 	conDropped = 0;
 	/** Guest pc sampling (KernelConfig.profile), once attached to the instance. */
 	profiler: Profiler | null = null;
+	/** Forced telemetry (KernelConfig.telemetry), once attached. */
+	telemetry: Telemetry | null = null;
+	/** wasm_tel_clock calls (telemetry: a drain every 2048). */
+	telClockCalls = 0;
 
 	constructor(opts: KernelConfig) {
 		this.opts = opts;
@@ -480,6 +487,7 @@ export class Kernel {
 			// their threads end; nothing they write may come out).
 			this.conRing?.close();
 			this.profiler?.stop();
+			this.telemetry?.stop();
 			this.result = res;
 			// A snapshot asked for that never reached its consistent point.
 			const w = this.snapshotWaiter;
@@ -1202,6 +1210,13 @@ export class Kernel {
 				k.u8()[Number(buf) + n] = 0;
 			},
 			wasm_driver_console_size: (): number => k.consoleSize,
+			// Forced telemetry's record times (kwtel.c, telemetry.ts): the guest clock, not moved by the read.
+			// Every 2048 records it also drains the ring: the host's 20 ms timer alone can fall behind (a
+			// guest that rarely yields), and the ring then drops records.
+			wasm_tel_clock: (): bigint => {
+				if ((++k.telClockCalls & 2047) === 0) k.telemetry?.drain();
+				return BigInt(Math.round((guestPeekMs() + k.wasi.monoOffset) * 1e6));
+			},
 			// SMP (CONFIG_SMP kernels import these).
 			wasm_init_flag(): bigint {
 				const flag = k.exports?.__wasm_init_memory_flag;
@@ -1425,6 +1440,10 @@ export class Kernel {
 			const p = new Profiler(this.opts.profile);
 			if (p.attach(this, this.opts.spawnSampler)) this.profiler = p;
 		} else if (restore) profileOff(this);
+		if (this.opts.telemetry && !restore) {
+			const t = new Telemetry(this.opts.telemetry);
+			if (t.attach(this)) this.telemetry = t;
+		}
 		const entry = restore ? "kw_resume" : "_start";
 		const start = WebAssembly.promising(ex[entry] as () => unknown);
 		this.bootTime = performance.now();

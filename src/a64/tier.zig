@@ -26,6 +26,7 @@ const core = @import("../cpu/core.zig");
 const kwemu = @import("../emu/kwemu.zig");
 const jc = @import("../emu/jitcore.zig");
 const jit = @import("jit/emit.zig");
+const tel = @import("tel.zig");
 const Op = ops.Op;
 const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
@@ -102,6 +103,14 @@ pub const Blocks = struct {
                     }
                 }
             }
+            // Forced telemetry (tel.zig): mark calls and returns.
+            if (cpu.priv.a64.tel_on != 0) switch (d.op.h) {
+                .bl, .bl_f, .blr => d.op.g = tel.mark,
+                .br => if (tel.isRet(inst)) {
+                    d.op.g = tel.mark;
+                },
+                else => {},
+            };
             o[n] = d.op;
             n += 1;
             if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
@@ -300,6 +309,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             // up again (jitcore.zig, windowClose).
             if (jit.C.noteExit(cpu, xs, b)) continue;
         }
+        // Forced telemetry's sample stops (the kernel set tel_soft for
+        // this kw_run): at the start of the block the budget ends in,
+        // not inside it, so the next run enters a block it knows.
+        if (b.ninsn > left and cpu.priv.a64.tel_soft != 0) return stopEvent(cpu, .budget, .budget, 0);
         if (b.ninsn > left) {
             // Single-step: the budget ends inside this block.
             kwemu.count(cpu, "single_steps", 1);

@@ -15,6 +15,7 @@ const c = @import("common.zig");
 const decode = @import("decode.zig");
 const branch = @import("branch.zig");
 const tier = @import("tier.zig");
+const tel = @import("tel.zig");
 const kw_h = @import("kw_h");
 const options = @import("kwemu_options");
 
@@ -142,6 +143,10 @@ pub fn exportAbi() void {
     // (js/core/jit.ts) needs to read them.
     @export(&kw_debug_run_ref, .{ .name = "kw_debug_run_ref" });
     @export(&kw_debug_last_stop, .{ .name = "kw_debug_last_stop" });
+    // Not part of the ABI either: forced telemetry's shadow call stacks
+    // (tel.zig; the kernel's kwtel.c).
+    @export(&kw_tel_enable, .{ .name = "kw_tel_enable" });
+    @export(&kw_tel_stack, .{ .name = "kw_tel_stack" });
     if (kwemu.stats_on) @export(&kw_debug_stats, .{ .name = "kw_debug_stats" });
     if (kwemu.stats_on and @import("../emu/jitcore.zig").enabled)
         @export(&kwemu.kw_debug_cpu_of_jit_buf, .{ .name = "kw_debug_cpu_of_jit_buf" });
@@ -156,6 +161,17 @@ fn kw_debug_run_ref(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
 fn kw_debug_last_stop(cpu: *Cpu, block: *u64) callconv(.c) u32 {
     block.* = cpu.priv.a64.stop_block;
     return cpu.priv.a64.stop_tier;
+}
+/// Forced telemetry (tel.zig): mark call and return ops from now on (drops
+/// all decoded code when it changes); returns the new state.
+fn kw_tel_enable(cpu: *Cpu, on: u32) callconv(.c) u32 {
+    return tel.enable(cpu, on != 0);
+}
+/// The shadow call stack (struct kw_tel_cs) of the task the next kw_run runs, or 0;
+/// bit 0 set: that run's budget ends at a sample (tel_soft).
+fn kw_tel_stack(cpu: *Cpu, cs: u64) callconv(.c) void {
+    cpu.priv.a64.tel_cs = cs & ~@as(u64, 1);
+    cpu.priv.a64.tel_soft = @intCast(cs & 1);
 }
 /// Word by word through volatile pointers (a struct copy would call memmove).
 fn kw_debug_stats(cpu: *Cpu, out: *kwemu.Stats) callconv(.c) void {

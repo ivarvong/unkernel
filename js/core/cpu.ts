@@ -274,6 +274,8 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
+		// Forced telemetry's record times (kwtel.c): this CPU's monotonic clock, as clock_time_get.
+		wasm_tel_clock: (): bigint => BigInt(Math.round((performance.timeOrigin + performance.now() - (clock ? clock[0]! : init.epochMs)) * 1e6)),
 		...jit.imports(),
 		// A task started on a fresh stack on another CPU: its old one here never runs again.
 		wasm_stack_drop(task: bigint): void {

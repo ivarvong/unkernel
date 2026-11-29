@@ -62,4 +62,12 @@ pub const Priv = extern struct {
     stop_tier: u32 = 0,
     _stop_pad: u32 = 0,
     stop_block: u64 = 0,
+    /// Forced telemetry (tel.zig): the current task's shadow call stack
+    /// (struct kw_tel_cs, 0: none), set by the kernel before each kw_run,
+    /// and whether the decoder marks call and return ops.
+    tel_cs: u64 = 0,
+    tel_on: u32 = 0,
+    /// This kw_run's budget ends at a telemetry sample: stop at the start
+    /// of the block it ends in (tier.run) instead of single-stepping into it.
+    tel_soft: u32 = 0,
 };

@@ -48,6 +48,7 @@ const Block = kwemu.Block;
 const Region = jc.Region;
 const W = jc.W;
 const alu = @import("alu.zig");
+const tel = @import("../tel.zig");
 
 pub const kinds = [_]ops.H{
     .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto,
@@ -68,12 +69,33 @@ pub fn usage(o: Op) Use {
         .bcond_x, .bcond => .{ .flags_read = true },
         .cbz_x, .tbz_x, .cbz, .tbz => cm.rd(o.a),
         .b_f, .b, .goto => .{},
-        .bl_f, .bl => cm.wr(30),
-        .br => cm.rd(o.b),
-        .blr => cm.rd(o.b).with(cm.wr(30)),
+        .bl_f, .bl => if (o.g != 0) cm.wr(30).with(cm.rd(31)) else cm.wr(30),
+        .br => if (o.g != 0) cm.rd(o.b).with(cm.rd(31)) else cm.rd(o.b),
+        .blr => if (o.g != 0) cm.rd(o.b).with(cm.wr(30)).with(cm.rd(31)) else cm.rd(o.b).with(cm.wr(30)),
         else => unreachable,
     };
 }
+
+/// Forced telemetry (tel.zig): a marked call or return calls tel.jitTel
+/// (cpu, kind, value, sp) through the table; false without a table, and
+/// the op is handed back to the decoded tier, which keeps the stack.
+fn telCall(e: *Emit, at: At, kind: u64, value: Use_v) bool {
+    if (!e.table) {
+        e.handBack(at.k, at.pc);
+        return false;
+    }
+    e.get(jc.l_cpu);
+    e.k64(kind);
+    switch (value) {
+        .k => |v| e.k64(v),
+        .reg => |r| cm.get(e, r),
+    }
+    cm.get(e, 31);
+    e.callTable(@intFromPtr(&tel.jitTel));
+    e.op(W.drop);
+    return true;
+}
+const Use_v = union(enum) { k: u64, reg: u8 };
 
 /// x30 of a followed BL: (imm & ~0xfff) + d:e (tier.zig, decode).
 fn link(o: Op) u64 {
@@ -145,17 +167,23 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .b_f => {},
         .bl_f => {
+            if (o.g != 0 and !telCall(e, at, 0, .{ .k = link(o) })) return;
             e.k64(link(o));
             cm.set(e, 30);
         },
         .b, .bl, .goto => {
             if (o.h == .bl) {
+                if (o.g != 0 and !telCall(e, at, 0, .{ .k = at.b.end_pc })) return;
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
             }
             if (at.self_loop) e.backEdge(at.b) else e.exit(o.imm, jc.code_done);
         },
         .br, .blr => {
+            if (o.g != 0) {
+                const ok = if (o.h == .blr) telCall(e, at, 0, .{ .k = at.b.end_pc }) else telCall(e, at, 1, .{ .reg = o.b });
+                if (!ok) return;
+            }
             jit.sync(e);
             // The target first: BLR X30 jumps to the old x30.
             cm.get(e, o.b);

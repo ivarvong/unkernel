@@ -12,6 +12,7 @@ import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
 import type { JitStats, KwemuStats } from "./jit.ts";
 import type { ProfileOptions, ProfileReport, SamplerHandle, SamplerInit } from "./profile.ts";
+import type { TelemetryOptions, TelemetryStats } from "./telemetry.ts";
 import type { SoundHost, SoundInOption, SoundInStats, SoundOption, SoundState, SoundStats } from "./sound.ts";
 import { CameraFrameStore, prepareCamera, type CameraFormat, type CameraOption, type CameraStats } from "./camera.ts";
 import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
@@ -358,6 +359,8 @@ export interface CreateKernelOptions {
 	 * (with a log line). Default: off.
 	 */
 	profile?: boolean | ProfileOptions;
+	/** Forced telemetry (telemetry.ts; read it with telemetry()): armed at boot. Default: off. */
+	telemetry?: TelemetryOptions;
 	/**
 	 * @internal Worker mode with the shared transport: the console ring the
 	 * owner reads (KernelConfig.consoleRing; console-ring.ts).
@@ -1088,6 +1091,14 @@ export class KernelInstance implements KernelHandle {
 		return Promise.resolve(this.kernel.profiler?.report());
 	}
 
+	/** With the telemetry option: the drained log and its stats (telemetry.ts), else undefined. */
+	telemetry(): { log: Uint8Array[]; stats: TelemetryStats } | undefined {
+		const t = this.kernel.telemetry;
+		if (!t) return undefined;
+		t.drain();
+		return { log: t.log(), stats: t.stats() };
+	}
+
 	/** The kernel runs on this thread. */
 	get transport(): KernelTransport {
 		return "inline";
@@ -1312,6 +1323,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			consoleRing: opts.consoleRing,
 			flushOutput: opts.flushOutput,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
+			telemetry: opts.telemetry,
 			spawnSampler: platform.spawnSampler,
 			restore: opts.restore,
 			display: opts.display ?? (opts.gpu ? true : undefined),

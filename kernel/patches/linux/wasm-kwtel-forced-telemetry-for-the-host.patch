@@ -1,0 +1,1321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kernel-wasm <kernel-wasm@localhost>
+Date: Sun, 29 Nov 2026 19:47:33 +0000
+Subject: [PATCH] wasm: kwtel, forced telemetry for the host
+
+Let the host record what the guest does, with no change to its programs
+and nothing they can see or turn off: no file, no system call, no option.
+The host asks for it before boot by setting KW_TEL_ON and a sample period
+in the exported struct kw_tel; the kernel then allocates a 1 MiB ring at
+boot and writes compact binary records into it from the arch's own hooks,
+which the host drains as it drains kw_prof's rings:
+
+- samples every kw_tel.period user instructions of a CPU, exactly (the
+  budget is lowered to the end of the period, as prof.c does), with the
+  user stack from kwemu's shadow call stack of the task: kwemu keeps one
+  per task on BL, BLR and RET (kw_tel_enable(), kw_tel_stack(), outside
+  its ABI), so stacks are exact without frame pointers or DWARF;
+- per task: user instructions and system calls, in the switch records;
+- __switch_to(); every exec (start_thread(), so kernel_execve() too) and
+  the executable file mappings after it, mmap() and mprotect() with
+  PROT_EXEC, clone and exit, for symbolization by path and inode;
+- system calls with their duration; the socket behind accept, connect,
+  read, write, close and shutdown on any family (AF_UNIX peers by their
+  struct sock, AF_INET by port);
+- page faults the mm counted (not the A/D fixups), major or minor, and
+  the swap-ins, swap-outs, zswap loads and stores, major faults and
+  direct reclaim each fault or system call caused;
+- kwblk requests at issue and at completion.
+
+Unarmed, each hook costs a load of kw_tel_armed. Armed, each user task
+gets a 2 KiB shadow stack (freed in exit_thread(), hence
+HAVE_EXIT_THREAD), copied at fork.
+---
+ arch/wasm/Kconfig                 |   1 +
+ arch/wasm/Makefile                |   1 +
+ arch/wasm/include/asm/kwtel.h     | 264 ++++++++++
+ arch/wasm/include/asm/processor.h |   3 +
+ arch/wasm/kernel/Makefile         |   1 +
+ arch/wasm/kernel/kwemu_stub.c     |   7 +
+ arch/wasm/kernel/kwtel.c          | 770 ++++++++++++++++++++++++++++++
+ arch/wasm/kernel/process.c        |  13 +
+ arch/wasm/kernel/traps.c          |  25 +-
+ drivers/block/kwblk.c             |  10 +
+ 10 files changed, 1092 insertions(+), 3 deletions(-)
+ create mode 100644 arch/wasm/include/asm/kwtel.h
+ create mode 100644 arch/wasm/kernel/kwtel.c
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -33,6 +33,7 @@ config WASM
+ 	select GENERIC_CLOCKEVENTS
+ 	select GENERIC_SCHED_CLOCK
+ 	select HAVE_SYSCALL_TRACEPOINTS
++	select HAVE_EXIT_THREAD
+ 	select ARCH_HAVE_PANIC_NOTIFY
+ 	select ARCH_USE_BUILTIN_BSWAP
+ 	select ARCH_HAS_UBSAN
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -42,6 +42,7 @@ LDFLAGS_vmlinux += --export-table
+ LDFLAGS_vmlinux += --export=_start --export=ret_from_fork --export=kw_resume
+ LDFLAGS_vmlinux += --export=wasm_host_irqs --export=linux_banner
+ LDFLAGS_vmlinux += --export=_end --export=kw_prof
++LDFLAGS_vmlinux += --export-if-defined=kw_tel
+ LDFLAGS_vmlinux += --export-if-defined=kw_secondary_entry
+ LDFLAGS_vmlinux += --export-if-defined=kw_secondary_resume
+ LDFLAGS_vmlinux += --export-if-defined=__wasm_init_memory_flag
+diff --git a/arch/wasm/include/asm/kwtel.h b/arch/wasm/include/asm/kwtel.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kwtel.h
+@@ -0,0 +1,264 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Forced telemetry for the host (kwtel.c; host js/core/telemetry.ts).
++ *
++ * The host asks for it before boot by writing KW_TEL_ON (and a sample
++ * period) into the exported struct kw_tel; the kernel then allocates one
++ * ring of records at boot and fills it from the arch's own hooks: user
++ * instruction samples with exact stacks (kwemu's shadow call stacks), task
++ * switches, exec and executable mappings, system calls, page faults with
++ * the swap traffic they caused, kwblk requests and socket traffic. The
++ * host reads the ring and writes only `flags` (KW_TEL_ON off pauses the
++ * records) and `tail`. Nothing of it is reachable from user space: no
++ * file, no system call, no option.
++ *
++ * Records are 8-byte aligned, never wrap: a record that does not fit
++ * before the end of the ring is preceded by a KW_TEL_PAD record to the end.
++ * Each starts with struct kw_tel_hdr; `len` counts the header.
++ */
++
++#ifndef _ASM_WASM_KWTEL_H
++#define _ASM_WASM_KWTEL_H
++
++#ifndef __ASSEMBLY__
++#include <linux/types.h>
++#endif
++
++#define KW_TEL_VERSION		1
++#define KW_TEL_RING_SIZE	(1U << 20)	/* bytes */
++#define KW_TEL_CS_CAP		128		/* shadow stack entries per task */
++#define KW_TEL_FRAMES		128		/* frames per sample (top first) */
++
++/* kw_tel.flags (host) */
++#define KW_TEL_ON		1
++
++/* kw_tel_hdr.type */
++#define KW_TEL_PAD		0
++#define KW_TEL_SAMPLE		1	/* struct kw_tel_sample + u64 frames[nframes] */
++#define KW_TEL_SWITCH		2
++#define KW_TEL_EXEC		3	/* + path */
++#define KW_TEL_MMAP		4	/* + path */
++#define KW_TEL_SYS		5
++#define KW_TEL_FAULT		6
++#define KW_TEL_VM		7	/* vm events a syscall or fault of the task caused */
++#define KW_TEL_SOCK		8
++#define KW_TEL_BLK		9
++#define KW_TEL_CLONE		10
++#define KW_TEL_EXIT		11
++#define KW_TEL_COUNTERS		12	/* the CPU's vm event totals, every 10 ms of busy time */
++#define KW_TEL_BOOT		13	/* first record: the period and the ring */
++
++#ifndef __ASSEMBLY__
++struct kw_tel_hdr {
++	u16 type;
++	u16 len;	/* bytes, with this header, a multiple of 8 */
++	u32 tid;	/* the task (0: none) */
++	u64 ts;		/* local_clock() ns */
++};
++
++struct kw_tel_sample {
++	u32 tgid;
++	u16 nframes;
++	u16 flags;	/* KW_TEL_SF_* */
++	u32 resync;	/* the task's mismatched RETs so far */
++	u32 depth;	/* shadow stack depth (may exceed nframes) */
++	u64 insns;	/* the task's user instructions so far */
++	u64 pc;
++	u64 sp;
++};
++#define KW_TEL_SF_TRUNC		1	/* frames between pc and frames[0] are missing (deeper than kept) */
++#define KW_TEL_SF_NOSTACK	2	/* the task has no shadow stack */
++
++struct kw_tel_switch {
++	u32 next_tid;
++	u32 next_tgid;
++	u32 prev_tgid;
++	u32 prev_state;
++	u64 prev_insns;
++	u64 prev_syscalls;
++	char next_comm[16];
++};
++
++struct kw_tel_exec {
++	u32 tgid;
++	u32 pathlen;
++	char comm[16];
++};
++
++struct kw_tel_mmap {
++	u32 tgid;
++	u32 vm_flags;
++	u64 start;
++	u64 end;
++	u64 off;	/* file offset of start */
++	u64 ino;
++	u32 dev;
++	u32 pathlen;
++};
++
++struct kw_tel_sys {
++	u32 nr;
++	u32 tgid;
++	s64 ret;
++	u64 dur;	/* ns; the header's ts is the entry */
++	u64 a0;
++	u64 a2;
++};
++
++/* kw_tel_fault.flags: the access (KW_ACCESS_*) in bits 0-3 and */
++#define KW_TEL_FF_MAJOR		0x10
++struct kw_tel_fault {
++	u64 addr;
++	u64 dur;
++	u64 pc;
++	u32 flags;
++	u32 tgid;
++};
++
++/* kw_tel_vm.ev[]: deltas over one syscall (nr) or fault (nr = -1) */
++enum { KW_TEL_V_PSWPIN, KW_TEL_V_PSWPOUT, KW_TEL_V_ZSWPIN, KW_TEL_V_ZSWPOUT,
++       KW_TEL_V_MAJFLT, KW_TEL_V_STALL, KW_TEL_V_NR };
++struct kw_tel_vm {
++	s32 nr;
++	u32 tgid;
++	u32 ev[KW_TEL_V_NR];
++};
++
++/* kw_tel_sock.op */
++enum { KW_TEL_S_ACCEPT = 1, KW_TEL_S_CONNECT, KW_TEL_S_READ, KW_TEL_S_WRITE,
++       KW_TEL_S_CLOSE, KW_TEL_S_SHUTDOWN };
++struct kw_tel_sock {
++	u16 op;
++	u16 family;
++	u32 fd;
++	s64 ret;
++	u64 dur;
++	u64 sk;		/* the socket's struct sock (identity while it lives) */
++	u64 peer;	/* AF_UNIX: the peer's struct sock, 0 if none */
++	u64 ino;
++	u32 laddr;	/* AF_INET, network order */
++	u32 raddr;
++	u16 lport;	/* host order */
++	u16 rport;
++	u32 tgid;
++};
++
++/* kw_tel_blk.phase */
++#define KW_TEL_B_ISSUE		0
++#define KW_TEL_B_DONE		1
++struct kw_tel_blk {
++	u64 id;		/* the request */
++	u64 sector;
++	u32 bytes;
++	u16 dev;
++	u8 op;		/* KWBLK_OP_* */
++	u8 phase;
++	s32 status;
++	u32 tgid;
++};
++
++struct kw_tel_clone {
++	u32 child_tid;
++	u32 child_tgid;
++	u64 flags;
++	u32 tgid;
++	u32 _pad;
++};
++
++struct kw_tel_exit {
++	u32 tgid;
++	s32 code;
++};
++
++struct kw_tel_counters {
++	u64 ev[KW_TEL_V_NR];
++	u64 pgfault;
++	u64 nr_free;	/* pages */
++};
++
++struct kw_tel_boot {
++	u64 period;
++	u32 ring_size;
++	u32 cs_cap;
++	u32 frames;
++	u32 _pad;
++};
++
++/* The host's view: exported as `kw_tel`. */
++struct kw_tel {
++	u32 version;
++	u32 flags;	/* host */
++	u64 period;	/* host, before boot: a sample every this many user instructions of a CPU (0: none) */
++	u32 ring;	/* address of the ring (0: not armed) */
++	u32 size;
++	u32 head;	/* bytes written (release) */
++	u32 tail;	/* host: bytes read */
++	u32 dropped;	/* records that found the ring full */
++	u32 armed;
++};
++
++/*
++ * A task's shadow call stack header (src/a64/tel.zig `Cs`, written by kwemu
++ * during kw_run()) and the rest of its telemetry state, in thread_struct.
++ */
++struct kw_tel_cs {
++	u32 depth;
++	u32 lo;		/* unused, 0 */
++	u32 resync;
++	u32 cap;
++	u64 ents;	/* u64[2 * cap]: return address, sp; 0: none */
++	u64 pushes;	/* unused, 0 */
++	u64 pops;	/* unused, 0 */
++};
++
++struct kw_tel_task {
++	struct kw_tel_cs cs;
++	u64 insns;
++	u64 syscalls;
++	u64 t0;
++	u32 ev0[KW_TEL_V_NR];
++	u32 flt0;
++	/* close(): the socket, taken at the entry */
++	struct kw_tel_sock close_sock;
++	bool close_valid;
++};
++
++#ifdef __KERNEL__
++struct kw_cpu;
++struct pt_regs;
++struct task_struct;
++struct kernel_clone_args;
++struct request;
++
++extern struct kw_tel kw_tel;
++extern bool kw_tel_armed;
++
++static __always_inline bool kw_tel_active(void)
++{
++	return READ_ONCE(kw_tel_armed);
++}
++
++/* user_mode_loop() (traps.c) */
++u64 kw_tel_enter(struct kw_cpu *cpu, bool step);
++bool kw_tel_leave(struct kw_cpu *cpu, struct pt_regs *regs, unsigned int ev, u64 rest);
++void kw_tel_sys_enter(struct pt_regs *regs, long nr);
++void kw_tel_sys_exit(struct pt_regs *regs, long nr);
++void kw_tel_fault_enter(void);
++void kw_tel_fault_exit(struct pt_regs *regs, unsigned long addr, unsigned int access);
++/* process.c */
++void kw_tel_switch(struct task_struct *prev, struct task_struct *next);
++void kw_tel_copy(struct task_struct *p, const struct kernel_clone_args *args);
++void kw_tel_exec_reset(void);
++void kw_tel_exec(void);
++void kw_tel_exit(struct task_struct *tsk);
++/* kwblk.c */
++void kw_tel_blk(u64 id, u8 op, u8 phase, u16 dev, u64 sector, u32 bytes, s32 status);
++
++/* kwemu, not part of its ABI (src/a64/tel.zig) */
++u32 kw_tel_enable(struct kw_cpu *cpu, u32 on);
++void kw_tel_stack(struct kw_cpu *cpu, u64 cs);
++#endif
++
++#endif /* !__ASSEMBLY__ */
++
++#endif /* _ASM_WASM_KWTEL_H */
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -4,6 +4,7 @@
+ #define _ASM_WASM_PROCESSOR_H
+ 
+ #include <linux/const.h>
++#include <asm/kwtel.h>
+ 
+ /* Calling C code requires the stack to be 16-byte alignment (LLVM mandated). */
+ #define STACK_ALIGN 16
+@@ -54,6 +55,8 @@ struct thread_struct {
+ 	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
+ 	void *park_arg;
+ 	int park_state;		/* KW_PARK_* (asm/park.h) */
++	/* Forced telemetry (kwtel.c): shadow call stack, counters. */
++	struct kw_tel_task tel;
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -10,6 +10,7 @@ obj-y += irqflags.o
+ obj-$(CONFIG_KW_PARK) += park.o
+ obj-y += process.o
+ obj-y += prof.o
++obj-y += kwtel.o
+ obj-y += ptrace.o
+ obj-y += random.o
+ obj-y += reboot.o
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -49,3 +49,10 @@ u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
+ 	*block = 0;
+ 	return 0;
+ }
++
++u32 kw_tel_enable(struct kw_cpu *cpu, u32 on)
++{
++	return 0;
++}
++
++void kw_tel_stack(struct kw_cpu *cpu, u64 cs) { }
+diff --git a/arch/wasm/kernel/kwtel.c b/arch/wasm/kernel/kwtel.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/kwtel.c
+@@ -0,0 +1,770 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Forced telemetry for the host (asm/kwtel.h; host js/core/telemetry.ts).
++ *
++ * Armed at boot when the host has set KW_TEL_ON in kw_tel before _start;
++ * then every hook below writes compact records into one ring that the host
++ * drains (it is the single consumer; the producers are this CPU's task
++ * context, its interrupts and __switch_to, so writes are made with
++ * interrupts off). Unarmed, each hook costs a load of kw_tel_armed.
++ *
++ * - Samples: every kw_tel.period user instructions of a CPU, exactly (the
++ *   budget is lowered to the end of the period, as prof.c does), with the
++ *   task's shadow call stack that kwemu keeps on BL, BLR and RET
++ *   (src/a64/tel.zig), pruned of frames below the current sp.
++ * - Per task: user instructions retired and system calls, carried by the
++ *   switch records.
++ * - System calls: number, first and third argument, result and duration;
++ *   exec and the executable file mappings of a process (after exec, mmap
++ *   and mprotect), clone, and the socket behind fd-based calls (accept,
++ *   connect, read, write, close, shutdown, on any family; AF_UNIX peers by
++ *   their struct sock, AF_INET by address and port).
++ * - Page faults that reached the fault handler (not the A/D fixups), with
++ *   their duration and whether they were major, and for faults and system
++ *   calls the swap-ins, swap-outs, zswap loads and stores, major faults and
++ *   reclaimed pages they caused on this CPU (direct reclaim included).
++ * - kwblk requests at issue and completion.
++ */
++
++#include <linux/dcache.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/gfp.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/mmap_lock.h>
++#include <linux/net.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/sched/clock.h>
++#include <linux/sched/task.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/vmstat.h>
++#include <net/af_unix.h>
++#include <net/inet_sock.h>
++#include <net/sock.h>
++#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
++#include <asm/kwtel.h>
++#include <asm/ptrace.h>
++#include <asm/wasm.h>
++#include <asm/unistd.h>
++
++/*
++ * Record times: the guest's monotonic clock as it stands (ns), without
++ * reading it the way the kernel's clocksource does. A host whose clock can
++ * stand still makes each guest read move the guest's clock (js/core
++ * wasi.ts, vclock.minStepMs), and telemetry must not change guest time.
++ */
++u64 wasm_tel_clock(void) __unkernel_import(wasm_tel_clock);
++
++static __always_inline u64 kw_tel_now(void)
++{
++	return wasm_tel_clock();
++}
++
++struct kw_tel kw_tel = {
++	.version = KW_TEL_VERSION,
++};
++bool kw_tel_armed;
++
++static u8 *kw_tel_ring;
++static DEFINE_RAW_SPINLOCK(kw_tel_lock);	/* SMP; UP: interrupts off suffice */
++
++struct kw_tel_cpu {
++	u64 icount0;
++	u64 left;
++	u64 last_counters;
++};
++static DEFINE_PER_CPU(struct kw_tel_cpu, kw_tel_cpu);
++
++static const enum vm_event_item kw_tel_vm_items[KW_TEL_V_NR] = {
++	[KW_TEL_V_PSWPIN] = PSWPIN,
++	[KW_TEL_V_PSWPOUT] = PSWPOUT,
++#ifdef CONFIG_ZSWAP
++	[KW_TEL_V_ZSWPIN] = ZSWPIN,
++	[KW_TEL_V_ZSWPOUT] = ZSWPOUT,
++#else
++	[KW_TEL_V_ZSWPIN] = PSWPIN,
++	[KW_TEL_V_ZSWPOUT] = PSWPOUT,
++#endif
++	[KW_TEL_V_MAJFLT] = PGMAJFAULT,
++	[KW_TEL_V_STALL] = ALLOCSTALL_NORMAL,	/* direct reclaim entered */
++};
++
++static __always_inline u32 kw_tel_ev(int i)
++{
++	return (u32)this_cpu_read(vm_event_states.event[kw_tel_vm_items[i]]);
++}
++
++static int __init kw_tel_init(void)
++{
++	struct kw_tel_boot *b;
++	unsigned long flags;
++	struct kw_tel_hdr *h;
++
++	if (!(READ_ONCE(kw_tel.flags) & KW_TEL_ON))
++		return 0;
++	/* A page of slack: a pad record's header may pass the end. */
++	kw_tel_ring = alloc_pages_exact(KW_TEL_RING_SIZE + PAGE_SIZE, GFP_KERNEL | __GFP_ZERO);
++	if (!kw_tel_ring) {
++		pr_warn("kwtel: no memory for the ring\n");
++		return 0;
++	}
++	kw_tel.size = KW_TEL_RING_SIZE;
++	kw_tel.head = kw_tel.tail = 0;
++	kw_tel_enable(wasm_kw_cpu, 1);
++	/* The host sees the ring once armed is set. */
++	smp_store_release(&kw_tel.ring, (u32)(unsigned long)kw_tel_ring);
++	WRITE_ONCE(kw_tel.armed, 1);
++	local_irq_save(flags);
++	h = (struct kw_tel_hdr *)kw_tel_ring;
++	h->type = KW_TEL_BOOT;
++	h->len = sizeof(*h) + sizeof(*b);
++	h->tid = 0;
++	h->ts = kw_tel_now();
++	b = (struct kw_tel_boot *)(h + 1);
++	b->period = READ_ONCE(kw_tel.period);
++	b->ring_size = KW_TEL_RING_SIZE;
++	b->cs_cap = KW_TEL_CS_CAP;
++	b->frames = KW_TEL_FRAMES;
++	smp_store_release(&kw_tel.head, h->len);
++	WRITE_ONCE(kw_tel_armed, true);
++	local_irq_restore(flags);
++	return 0;
++}
++/* After kw_cpu_setup() (tlb.c, an early initcall), whose kw_cpu_init() clears kwemu's state. */
++core_initcall(kw_tel_init);
++
++/*
++ * Reserve a record of `len` payload bytes (header included in the result);
++ * NULL if off or full. Call with interrupts off; kw_tel_commit() after.
++ */
++static struct kw_tel_hdr *kw_tel_reserve(unsigned int type, unsigned int len, u32 tid)
++{
++	u32 head, tail, off, room, need;
++	struct kw_tel_hdr *h;
++
++	if (!(READ_ONCE(kw_tel.flags) & KW_TEL_ON))
++		return NULL;
++	need = ALIGN(sizeof(*h) + len, 8);
++	if (IS_ENABLED(CONFIG_SMP))
++		raw_spin_lock(&kw_tel_lock);
++	head = kw_tel.head;
++	tail = smp_load_acquire(&kw_tel.tail);
++	off = head & (KW_TEL_RING_SIZE - 1);
++	room = KW_TEL_RING_SIZE - off;
++	if (room < need) {
++		/* Pad to the end; the record starts the ring again. */
++		if (head + room + need - tail > KW_TEL_RING_SIZE)
++			goto full;
++		h = (struct kw_tel_hdr *)(kw_tel_ring + off);
++		h->type = KW_TEL_PAD;
++		h->len = room > 0xffff ? 0 : room;	/* 0: to the end */
++		h->tid = 0;
++		h->ts = 0;
++		head += room;
++		off = 0;
++	}
++	if (head + need - tail > KW_TEL_RING_SIZE)
++		goto full;
++	kw_tel.head = head;	/* a pad, if any, is now part of the ring */
++	h = (struct kw_tel_hdr *)(kw_tel_ring + off);
++	memset(h, 0, need);
++	h->type = type;
++	h->len = need;
++	h->tid = tid;
++	h->ts = kw_tel_now();
++	return h;
++full:
++	WRITE_ONCE(kw_tel.dropped, kw_tel.dropped + 1);
++	if (IS_ENABLED(CONFIG_SMP))
++		raw_spin_unlock(&kw_tel_lock);
++	return NULL;
++}
++
++static void kw_tel_commit(struct kw_tel_hdr *h)
++{
++	smp_store_release(&kw_tel.head, kw_tel.head + h->len);
++	if (IS_ENABLED(CONFIG_SMP))
++		raw_spin_unlock(&kw_tel_lock);
++}
++
++/* ---- shadow stacks ---------------------------------------------------- */
++
++static void kw_tel_cs_alloc(struct task_struct *p, gfp_t gfp)
++{
++	struct kw_tel_cs *cs = &p->thread.tel.cs;
++	void *e = kmalloc(KW_TEL_CS_CAP * 16, gfp | __GFP_NOWARN);
++
++	if (!e)
++		return;
++	cs->depth = cs->lo = 0;
++	cs->cap = KW_TEL_CS_CAP;
++	WRITE_ONCE(cs->ents, (u64)(unsigned long)e);
++}
++
++static void kw_tel_counters(struct kw_tel_cpu *p, u64 now)
++{
++	struct kw_tel_counters *c;
++	struct kw_tel_hdr *h;
++	int i;
++
++	p->last_counters = now;
++	h = kw_tel_reserve(KW_TEL_COUNTERS, sizeof(*c), 0);
++	if (!h)
++		return;
++	c = (struct kw_tel_counters *)(h + 1);
++	for (i = 0; i < KW_TEL_V_NR; i++)
++		c->ev[i] = this_cpu_read(vm_event_states.event[kw_tel_vm_items[i]]);
++	c->pgfault = this_cpu_read(vm_event_states.event[PGFAULT]);
++	c->nr_free = global_zone_page_state(NR_FREE_PAGES);
++	kw_tel_commit(h);
++}
++
++/*
++ * Before kw_run() (interrupts off): name the task's shadow stack to kwemu,
++ * and with samples on lower the budget to what is left of the period;
++ * returns the part of the slice taken away.
++ */
++u64 kw_tel_enter(struct kw_cpu *cpu, bool step)
++{
++	struct kw_tel_cpu *p = this_cpu_ptr(&kw_tel_cpu);
++	struct kw_tel_task *t = &current->thread.tel;
++	u64 period = READ_ONCE(kw_tel.period);
++	u64 cs, rest = 0;
++
++	if (unlikely(!t->cs.ents))
++		kw_tel_cs_alloc(current, GFP_ATOMIC);
++	cs = t->cs.ents ? (u64)(unsigned long)&t->cs : 0;
++	p->icount0 = cpu->icount;
++	if (period && !step) {
++		if (!p->left || p->left > period)
++			p->left = period;
++		if (cpu->budget > p->left) {
++			rest = cpu->budget - p->left;
++			cpu->budget = p->left;
++		}
++	}
++	/*
++	 * Bit 0: this run's budget ends at a sample, so kwemu stops at the
++	 * start of the block the period ends in rather than single-stepping
++	 * into it (a stop mid-block makes the next run decode a new block
++	 * there, every sample). The sample is then taken at that block's
++	 * start: still a pure function of the instruction stream.
++	 */
++	kw_tel_stack(cpu, cs | (rest ? 1 : 0));
++	return rest;
++}
++
++static void kw_tel_sample(struct pt_regs *regs)
++{
++	struct task_struct *tsk = current;
++	struct kw_tel_task *t = &tsk->thread.tel;
++	struct kw_tel_cs *cs = &t->cs;
++	u64 sp = regs->user.sp, *e, *fr;
++	struct kw_tel_sample *s;
++	struct kw_tel_hdr *h;
++	u32 d, n = 0, i;
++	u16 flags = 0;
++
++	if (cs->ents) {
++		/* As kwemu prunes (src/a64/tel.zig): only the bottom cap entries are kept. */
++		e = (u64 *)(unsigned long)cs->ents;
++		d = cs->depth;
++		if (d > cs->cap && e[2 * (cs->cap - 1) + 1] < sp)
++			d = cs->cap;
++		if (d <= cs->cap)
++			while (d > 0 && e[2 * (d - 1) + 1] < sp)
++				d--;
++		cs->depth = d;
++		n = min_t(u32, min_t(u32, d, cs->cap), KW_TEL_FRAMES);
++		if (n < d)
++			flags |= KW_TEL_SF_TRUNC;
++	} else {
++		flags |= KW_TEL_SF_NOSTACK;
++		e = NULL;
++		d = 0;
++	}
++	h = kw_tel_reserve(KW_TEL_SAMPLE, sizeof(*s) + 8 * n, task_pid_nr(tsk));
++	if (!h)
++		return;
++	s = (struct kw_tel_sample *)(h + 1);
++	s->tgid = task_tgid_nr(tsk);
++	s->nframes = n;
++	s->flags = flags;
++	s->resync = cs->resync;
++	s->depth = d;
++	s->insns = t->insns;
++	s->pc = regs->user.pc;
++	s->sp = sp;
++	fr = (u64 *)(s + 1);
++	/* Top first: the deepest kept entry, down to the root. */
++	for (i = 0; i < n; i++)
++		fr[i] = e[2 * (n - 1 - i)];
++	kw_tel_commit(h);
++}
++
++/*
++ * After kw_run(): count the task's instructions, give the slice its rest
++ * back, sample where the period ended. True if kw_run() stopped only for
++ * the sample.
++ */
++bool kw_tel_leave(struct kw_cpu *cpu, struct pt_regs *regs, unsigned int ev, u64 rest)
++{
++	struct kw_tel_cpu *p = this_cpu_ptr(&kw_tel_cpu);
++	u64 retired = cpu->icount - p->icount0;
++	u64 period = READ_ONCE(kw_tel.period);
++	/* kwemu stopped before the block the period ends in (kw_tel_enter()). */
++	bool soft = ev == KW_EV_BUDGET && rest && cpu->budget;
++
++	current->thread.tel.insns += retired;
++	cpu->budget += rest;
++	if (!period)
++		return false;
++	if (retired < p->left && !soft) {
++		p->left -= retired;
++		return false;
++	}
++	p->left = 0;
++	kw_tel_sample(regs);
++	if (unlikely(kw_tel_now() - p->last_counters > 10 * NSEC_PER_MSEC))
++		kw_tel_counters(p, kw_tel_now());
++	return ev == KW_EV_BUDGET && rest;
++}
++
++/* ---- sockets ---------------------------------------------------------- */
++
++/* The socket behind fd, if it is one. Task context. */
++static bool kw_tel_sock_of(int fd, struct kw_tel_sock *s)
++{
++	struct socket *sock;
++	struct file *f;
++	struct sock *sk;
++	bool ok = false;
++
++	if (fd < 0)
++		return false;
++	f = fget_raw(fd);
++	if (!f)
++		return false;
++	sock = sock_from_file(f);
++	if (!sock || !sock->sk)
++		goto out;
++	sk = sock->sk;
++	s->fd = fd;
++	s->family = sk->sk_family;
++	s->sk = (u64)(unsigned long)sk;
++	s->ino = file_inode(f)->i_ino;
++	if (sk->sk_family == AF_UNIX) {
++		struct sock *peer = unix_peer(sk);
++
++		s->peer = (u64)(unsigned long)peer;
++	} else if (sk->sk_family == AF_INET || sk->sk_family == AF_INET6) {
++		/* IPv4 or v4-mapped: the addresses; the ports in either. */
++		s->laddr = sk->sk_rcv_saddr;
++		s->raddr = sk->sk_daddr;
++		s->lport = sk->sk_num;
++		s->rport = ntohs(sk->sk_dport);
++	}
++	ok = true;
++out:
++	fput(f);
++	return ok;
++}
++
++static void kw_tel_sock_emit(const struct kw_tel_sock *src, unsigned int op, s64 ret, u64 dur, u64 t0)
++{
++	struct kw_tel_sock *s;
++	struct kw_tel_hdr *h;
++	unsigned long flags;
++
++	local_irq_save(flags);
++	h = kw_tel_reserve(KW_TEL_SOCK, sizeof(*s), task_pid_nr(current));
++	if (h) {
++		h->ts = t0;
++		s = (struct kw_tel_sock *)(h + 1);
++		*s = *src;
++		s->op = op;
++		s->ret = ret;
++		s->dur = dur;
++		s->tgid = task_tgid_nr(current);
++		kw_tel_commit(h);
++	}
++	local_irq_restore(flags);
++}
++
++/* ---- executable mappings ---------------------------------------------- */
++
++/* Every executable file mapping of current's mm in [start, end). Task context, may sleep. */
++static void kw_tel_maps(unsigned long start, unsigned long end)
++{
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	char *buf;
++
++	if (!mm)
++		return;
++	buf = (char *)__get_free_page(GFP_KERNEL);
++	if (!buf)
++		return;
++	mmap_read_lock(mm);
++	{
++		VMA_ITERATOR(vmi, mm, start);
++
++		for_each_vma_range(vmi, vma, end) {
++			struct kw_tel_mmap *m;
++			struct kw_tel_hdr *h;
++			unsigned long flags;
++			char *p;
++			int n;
++
++			if (!(vma->vm_flags & VM_EXEC) || !vma->vm_file)
++				continue;
++			p = d_path(file_user_path(vma->vm_file), buf, PAGE_SIZE);
++			if (IS_ERR(p))
++				continue;
++			n = strlen(p);
++			local_irq_save(flags);
++			h = kw_tel_reserve(KW_TEL_MMAP, sizeof(*m) + n + 1, task_pid_nr(current));
++			if (h) {
++				m = (struct kw_tel_mmap *)(h + 1);
++				m->tgid = task_tgid_nr(current);
++				m->vm_flags = vma->vm_flags;
++				m->start = vma->vm_start;
++				m->end = vma->vm_end;
++				m->off = (u64)vma->vm_pgoff << PAGE_SHIFT;
++				m->ino = file_inode(vma->vm_file)->i_ino;
++				m->dev = file_inode(vma->vm_file)->i_sb->s_dev;
++				m->pathlen = n;
++				memcpy(m + 1, p, n + 1);
++				kw_tel_commit(h);
++			}
++			local_irq_restore(flags);
++		}
++	}
++	mmap_read_unlock(mm);
++	free_page((unsigned long)buf);
++}
++
++/* start_thread(): every exec, kernel_execve() too (init, usermode helpers); the new image is mapped. */
++void kw_tel_exec(void)
++{
++	struct mm_struct *mm = current->mm;
++	struct kw_tel_exec *x;
++	struct kw_tel_hdr *h;
++	unsigned long flags;
++	struct file *exe;
++	char *buf, *p = NULL;
++	int n = 0;
++
++	buf = (char *)__get_free_page(GFP_KERNEL);
++	exe = mm ? get_mm_exe_file(mm) : NULL;
++	if (exe && buf) {
++		p = d_path(file_user_path(exe), buf, PAGE_SIZE);
++		if (IS_ERR(p))
++			p = NULL;
++		else
++			n = strlen(p);
++	}
++	local_irq_save(flags);
++	h = kw_tel_reserve(KW_TEL_EXEC, sizeof(*x) + n + 1, task_pid_nr(current));
++	if (h) {
++		x = (struct kw_tel_exec *)(h + 1);
++		x->tgid = task_tgid_nr(current);
++		x->pathlen = n;
++		memcpy(x->comm, current->comm, sizeof(x->comm));
++		if (p)
++			memcpy(x + 1, p, n + 1);
++		kw_tel_commit(h);
++	}
++	local_irq_restore(flags);
++	if (exe)
++		fput(exe);
++	if (buf)
++		free_page((unsigned long)buf);
++	kw_tel_maps(0, TASK_SIZE);
++}
++
++/* ---- system calls and faults ------------------------------------------ */
++
++static void kw_tel_ev_start(struct kw_tel_task *t)
++{
++	int i;
++
++	for (i = 0; i < KW_TEL_V_NR; i++)
++		t->ev0[i] = kw_tel_ev(i);
++}
++
++static void kw_tel_ev_end(struct kw_tel_task *t, int nr)
++{
++	struct kw_tel_vm *v;
++	struct kw_tel_hdr *h;
++	u32 d[KW_TEL_V_NR];
++	unsigned long flags;
++	bool any = false;
++	int i;
++
++	for (i = 0; i < KW_TEL_V_NR; i++) {
++		d[i] = kw_tel_ev(i) - t->ev0[i];
++		any |= d[i] != 0;
++	}
++	if (!any)
++		return;
++	local_irq_save(flags);
++	h = kw_tel_reserve(KW_TEL_VM, sizeof(*v), task_pid_nr(current));
++	if (h) {
++		v = (struct kw_tel_vm *)(h + 1);
++		v->nr = nr;
++		v->tgid = task_tgid_nr(current);
++		memcpy(v->ev, d, sizeof(d));
++		kw_tel_commit(h);
++	}
++	local_irq_restore(flags);
++}
++
++static bool kw_tel_fd_call(long nr)
++{
++	switch (nr) {
++	case __NR_read: case __NR_write: case __NR_readv: case __NR_writev:
++	case __NR_sendto: case __NR_recvfrom: case __NR_sendmsg: case __NR_recvmsg:
++	case __NR_sendfile: case __NR_shutdown: case __NR_connect:
++	case __NR_accept: case __NR_accept4:
++		return true;
++	}
++	return false;
++}
++
++void kw_tel_sys_enter(struct pt_regs *regs, long nr)
++{
++	struct kw_tel_task *t = &current->thread.tel;
++
++	t->syscalls++;
++	if (nr == __NR_exit || nr == __NR_exit_group)
++		return;	/* kw_tel_exit() records it */
++	t->close_valid = false;
++	if (nr == __NR_close) {
++		memset(&t->close_sock, 0, sizeof(t->close_sock));
++		t->close_valid = kw_tel_sock_of((int)regs->user.x[0], &t->close_sock);
++	}
++	kw_tel_ev_start(t);
++	t->t0 = kw_tel_now();
++}
++
++void kw_tel_sys_exit(struct pt_regs *regs, long nr)
++{
++	struct kw_tel_task *t = &current->thread.tel;
++	s64 ret = (s64)regs->user.x[0];
++	u64 dur = kw_tel_now() - t->t0;
++	struct kw_tel_sys *y;
++	struct kw_tel_hdr *h;
++	unsigned long flags;
++
++	local_irq_save(flags);
++	h = kw_tel_reserve(KW_TEL_SYS, sizeof(*y), task_pid_nr(current));
++	if (h) {
++		h->ts = t->t0;
++		y = (struct kw_tel_sys *)(h + 1);
++		y->nr = nr;
++		y->tgid = task_tgid_nr(current);
++		y->ret = ret;
++		y->dur = dur;
++		y->a0 = regs->orig_x0;
++		y->a2 = regs->user.x[2];
++		kw_tel_commit(h);
++	}
++	local_irq_restore(flags);
++	kw_tel_ev_end(t, nr);
++
++	if (nr == __NR_close) {
++		if (t->close_valid)
++			kw_tel_sock_emit(&t->close_sock, KW_TEL_S_CLOSE, ret, dur, t->t0);
++	} else if (kw_tel_fd_call(nr)) {
++		struct kw_tel_sock s = {};
++		int fd = (nr == __NR_accept || nr == __NR_accept4) ? (int)ret : (int)regs->orig_x0;
++		unsigned int op;
++
++		if (kw_tel_sock_of(fd, &s)) {
++			switch (nr) {
++			case __NR_accept: case __NR_accept4: op = KW_TEL_S_ACCEPT; break;
++			case __NR_connect: op = KW_TEL_S_CONNECT; break;
++			case __NR_shutdown: op = KW_TEL_S_SHUTDOWN; break;
++			case __NR_read: case __NR_readv: case __NR_recvfrom: case __NR_recvmsg:
++				op = KW_TEL_S_READ; break;
++			default: op = KW_TEL_S_WRITE; break;
++			}
++			kw_tel_sock_emit(&s, op, ret, dur, t->t0);
++		}
++	} else if ((nr == __NR_mmap && !IS_ERR_VALUE((unsigned long)ret) && (regs->user.x[2] & PROT_EXEC)) ||
++		   (nr == __NR_mprotect && ret == 0 && (regs->user.x[2] & PROT_EXEC))) {
++		unsigned long start = nr == __NR_mmap ? (unsigned long)ret : (unsigned long)regs->orig_x0;
++
++		kw_tel_maps(start, start + PAGE_ALIGN(regs->user.x[1]));
++	} else if ((nr == __NR_clone || nr == __NR_clone3) && ret > 0) {
++		u64 cf = nr == __NR_clone ? regs->orig_x0 : 0;
++		struct kw_tel_clone *c;
++
++		if (nr == __NR_clone3) {
++			struct clone_args __user *ua = (void __user *)regs->orig_x0;
++			u64 v;
++
++			if (!get_user(v, &ua->flags))
++				cf = v;
++		}
++		local_irq_save(flags);
++		h = kw_tel_reserve(KW_TEL_CLONE, sizeof(*c), task_pid_nr(current));
++		if (h) {
++			c = (struct kw_tel_clone *)(h + 1);
++			c->child_tid = ret;
++			c->child_tgid = (cf & CLONE_THREAD) ? task_tgid_nr(current) : ret;
++			c->flags = cf;
++			c->tgid = task_tgid_nr(current);
++			kw_tel_commit(h);
++		}
++		local_irq_restore(flags);
++	}
++}
++
++void kw_tel_fault_enter(void)
++{
++	struct kw_tel_task *t = &current->thread.tel;
++
++	kw_tel_ev_start(t);
++	t->flt0 = current->min_flt + current->maj_flt;
++	t->t0 = kw_tel_now();
++}
++
++void kw_tel_fault_exit(struct pt_regs *regs, unsigned long addr, unsigned int access)
++{
++	struct kw_tel_task *t = &current->thread.tel;
++	u32 majd = kw_tel_ev(KW_TEL_V_MAJFLT) - t->ev0[KW_TEL_V_MAJFLT];
++	struct kw_tel_fault *f;
++	struct kw_tel_hdr *h;
++	unsigned long flags;
++	u64 dur;
++
++	/* An A/D fixup, or an error: not a fault the mm counted. */
++	if (current->min_flt + current->maj_flt == t->flt0)
++		return;
++	dur = kw_tel_now() - t->t0;
++	local_irq_save(flags);
++	h = kw_tel_reserve(KW_TEL_FAULT, sizeof(*f), task_pid_nr(current));
++	if (h) {
++		h->ts = t->t0;
++		f = (struct kw_tel_fault *)(h + 1);
++		f->addr = addr;
++		f->dur = dur;
++		f->pc = regs->user.pc;
++		f->flags = access | (majd ? KW_TEL_FF_MAJOR : 0);
++		f->tgid = task_tgid_nr(current);
++		kw_tel_commit(h);
++	}
++	local_irq_restore(flags);
++	kw_tel_ev_end(t, -1);
++}
++
++/* ---- tasks ------------------------------------------------------------ */
++
++/* __switch_to(), interrupts off. */
++void kw_tel_switch(struct task_struct *prev, struct task_struct *next)
++{
++	struct kw_tel_switch *s;
++	struct kw_tel_hdr *h;
++
++	h = kw_tel_reserve(KW_TEL_SWITCH, sizeof(*s), task_pid_nr(prev));
++	if (!h)
++		return;
++	s = (struct kw_tel_switch *)(h + 1);
++	s->next_tid = task_pid_nr(next);
++	s->next_tgid = task_tgid_nr(next);
++	s->prev_tgid = task_tgid_nr(prev);
++	s->prev_state = READ_ONCE(prev->__state);
++	s->prev_insns = prev->thread.tel.insns;
++	s->prev_syscalls = prev->thread.tel.syscalls;
++	memcpy(s->next_comm, next->comm, sizeof(s->next_comm));
++	kw_tel_commit(h);
++}
++
++/*
++ * copy_thread(): the child starts with its own state (dup_task_struct()
++ * copied the parent's); a user child that goes on in the parent's frames
++ * (fork, vfork: no new stack) gets a copy of its shadow stack.
++ */
++void kw_tel_copy(struct task_struct *p, const struct kernel_clone_args *args)
++{
++	struct kw_tel_task *t = &p->thread.tel;
++	struct kw_tel_cs *pcs = &current->thread.tel.cs;
++
++	memset(t, 0, sizeof(*t));
++	if (!kw_tel_active() || args->fn)
++		return;
++	kw_tel_cs_alloc(p, GFP_KERNEL);
++	if (t->cs.ents && pcs->ents && !args->stack) {
++		memcpy((void *)(unsigned long)t->cs.ents, (void *)(unsigned long)pcs->ents,
++		       KW_TEL_CS_CAP * 16);
++		t->cs.depth = pcs->depth;
++		t->cs.lo = pcs->lo;
++	}
++}
++
++/* flush_thread(), at exec: the old image's frames are gone. */
++void kw_tel_exec_reset(void)
++{
++	struct kw_tel_cs *cs = &current->thread.tel.cs;
++
++	cs->depth = cs->lo = 0;
++}
++
++/* exit_thread(): the last of the task's user state. */
++void kw_tel_exit(struct task_struct *tsk)
++{
++	struct kw_tel_cs *cs = &tsk->thread.tel.cs;
++	void *e = (void *)(unsigned long)cs->ents;
++
++	if (kw_tel_active() && tsk == current) {
++		struct kw_tel_exit *x;
++		struct kw_tel_hdr *h;
++		unsigned long flags;
++
++		local_irq_save(flags);
++		h = kw_tel_reserve(KW_TEL_EXIT, sizeof(*x), task_pid_nr(tsk));
++		if (h) {
++			x = (struct kw_tel_exit *)(h + 1);
++			x->tgid = task_tgid_nr(tsk);
++			x->code = tsk->exit_code;
++			kw_tel_commit(h);
++		}
++		local_irq_restore(flags);
++	}
++	WRITE_ONCE(cs->ents, 0);
++	cs->depth = cs->lo = 0;
++	kfree(e);
++}
++
++/* ---- kwblk -------------------------------------------------------------- */
++
++void kw_tel_blk(u64 id, u8 op, u8 phase, u16 dev, u64 sector, u32 bytes, s32 status)
++{
++	struct kw_tel_blk *b;
++	struct kw_tel_hdr *h;
++	unsigned long flags;
++
++	local_irq_save(flags);
++	h = kw_tel_reserve(KW_TEL_BLK, sizeof(*b), in_task() ? task_pid_nr(current) : 0);
++	if (h) {
++		b = (struct kw_tel_blk *)(h + 1);
++		b->id = id;
++		b->sector = sector;
++		b->bytes = bytes;
++		b->dev = dev;
++		b->op = op;
++		b->phase = phase;
++		b->status = status;
++		b->tgid = in_task() ? task_tgid_nr(current) : 0;
++		kw_tel_commit(h);
++	}
++	local_irq_restore(flags);
++}
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -24,6 +24,7 @@
+ #include <asm/entry.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
++#include <asm/kwtel.h>
+ #include <asm/park.h>
+ #include <asm/wasm.h>
+ 
+@@ -206,6 +207,8 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	}
+ #endif
+ 
++	if (unlikely(kw_tel_active()))
++		kw_tel_switch(prev, next);
+ 	return wasm_arch_switch(prev, next, is_new,
+ 				READ_ONCE(prev->__state) == TASK_DEAD);
+ }
+@@ -411,6 +414,13 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 
+ void flush_thread(void)
+ {
++	if (unlikely(kw_tel_active()))
++		kw_tel_exec_reset();
++}
++
++void exit_thread(struct task_struct *tsk)
++{
++	kw_tel_exit(tsk);
+ }
+ 
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -418,6 +428,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	struct pt_regs *childregs = task_pt_regs(p);
+ 
+ 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
++	kw_tel_copy(p, args);
+ 
+ 	if (unlikely(args->fn)) {
+ 		/* Kernel thread (or user worker). */
+@@ -467,6 +478,8 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ 	regs->user.pc = pc;
+ 	regs->user.sp = sp;
+ 	regs->kernel = 0;
++	if (unlikely(kw_tel_active()))
++		kw_tel_exec();
+ }
+ 
+ void show_regs(struct pt_regs *regs)
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -18,6 +18,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+ #include <asm/kwprof.h>
++#include <asm/kwtel.h>
+ #include <asm/park.h>
+ #include <asm/syscall.h>
+ #include <asm/tlbflush.h>
+@@ -74,12 +75,18 @@ static void do_syscall(struct pt_regs *regs)
+ 	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
+ 	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
+ 	    nr != NO_SYSCALL) {
++		bool tel = kw_tel_active();
++
++		if (unlikely(tel))
++			kw_tel_sys_enter(regs, nr);
+ 		if (nr >= 0 && nr < NR_syscalls) {
+ 			nr = array_index_nospec(nr, NR_syscalls);
+ 			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
+ 		} else {
+ 			regs->user.x[0] = -ENOSYS;
+ 		}
++		if (unlikely(tel))
++			kw_tel_sys_exit(regs, nr);
+ 	}
+ 
+ 	syscall_exit_to_user_mode(regs);
+@@ -106,7 +113,13 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ 	regs->badaddr = addr;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+-	do_user_page_fault(regs, addr, access);
++	if (unlikely(kw_tel_active())) {
++		kw_tel_fault_enter();
++		do_user_page_fault(regs, addr, access);
++		kw_tel_fault_exit(regs, addr, access);
++	} else {
++		do_user_page_fault(regs, addr, access);
++	}
+ 	local_irq_disable();
+ 	irqentry_exit_to_user_mode(regs);
+ }
+@@ -148,8 +161,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 	unsigned int ev;
+ 
+ 	for (;;) {
+-		u64 prof_rest, step_rest = 0;
+-		bool prof, step;
++		u64 prof_rest, tel_rest, step_rest = 0;
++		bool prof, tel, tel_only, step;
+ 
+ 		regs->cause = PT_CAUSE_NONE;
+ 
+@@ -184,6 +197,9 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ resume:
+ 		prof = !step && kw_prof_active();
+ 		prof_rest = unlikely(prof) ? kw_prof_enter(cpu) : 0;
++		/* Forced telemetry (kwtel.c): the task's shadow stack, its sample period. */
++		tel = kw_tel_active();
++		tel_rest = unlikely(tel) ? kw_tel_enter(cpu, step) : 0;
+ 
+ 		/*
+ 		 * As after ERET, user mode runs with interrupts enabled. On SMP
+@@ -204,8 +220,11 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		 * A stop only for an instruction sample: user code goes on, as if
+ 		 * it had not stopped (the exclusive monitor stays).
+ 		 */
++		tel_only = unlikely(tel) && kw_tel_leave(cpu, regs, ev, tel_rest);
+ 		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
+ 			goto resume;
++		if (tel_only)
++			goto resume;
+ 
+ 		/*
+ 		 * A step that retired its instruction (the budget of 1 used)
+diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
+--- a/drivers/block/kwblk.c
++++ b/drivers/block/kwblk.c
+@@ -43,6 +43,9 @@
+ #include <linux/slab.h>
+ #include <asm/irq.h>
+ #include <asm/wasm.h>
++#ifdef CONFIG_WASM
++#include <asm/kwtel.h>
++#endif
+ 
+ #define KWBLK_MAX_DEVS		16
+ #define KWBLK_MINORS		16
+@@ -204,6 +207,9 @@ static blk_status_t kwblk_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	req->nr_segs = n;
+ 
+ 	blk_mq_start_request(rq);
++	if (unlikely(kw_tel_active()))
++		kw_tel_blk((u64)(unsigned long)rq, req->op, KW_TEL_B_ISSUE, req->dev,
++			   req->sector, req->bytes, 0);
+ #ifdef CONFIG_SMP
+ 	if (smp_processor_id()) {
+ 		kwblk_defer(rq);
+@@ -226,6 +232,10 @@ static irqreturn_t kwblk_irq(int irq, void *dev_id)
+ 	any = kwblk_submit_pending();
+ #endif
+ 	while ((req = wasm_driver_block_reap())) {
++		if (unlikely(kw_tel_active()))
++			kw_tel_blk((u64)(unsigned long)blk_mq_rq_from_pdu(req), req->op,
++				   KW_TEL_B_DONE, req->dev, req->sector, req->bytes,
++				   req->status);
+ 		blk_mq_end_request(blk_mq_rq_from_pdu(req),
+ 				   errno_to_blk_status(req->status));
+ 		any = true;

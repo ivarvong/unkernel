@@ -14,6 +14,7 @@
 //! SB, DSB nXS, and every system register or SYS operation not listed in
 //! `sysreg` and `sysOp`.
 
+const tel = @import("tel.zig");
 const c = @import("common.zig");
 const core = @import("../cpu/core.zig");
 
@@ -30,7 +31,10 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
 
 fn branchImm(s: c.St, inst: u32) c.Exit {
     const off = c.sextN(@as(u64, c.bits(inst, 25, 0)) << 2, 28);
-    if (c.bit(inst, 31)) s.r.x[30] = s.r.pc +% 4; // BL
+    if (c.bit(inst, 31)) {
+        s.r.x[30] = s.r.pc +% 4; // BL
+        if (s.m.priv.a64.tel_on != 0) tel.push(s.m, s.r.x[30], s.r.sp);
+    }
     return c.jump(s, s.r.pc +% off);
 }
 
@@ -63,6 +67,13 @@ fn branchReg(s: c.St, inst: u32) c.Exit {
         2 => {}, // RET
         else => return c.ill(s, inst),
     }
+    // Forced telemetry (tel.zig): the reference loop also runs calls and
+    // returns (a single-stepped block tail, a ptrace step).
+    if (s.m.priv.a64.tel_on != 0) switch (c.bits(inst, 24, 21)) {
+        1 => tel.push(s.m, s.r.x[30], s.r.sp),
+        2 => tel.pop(s.m, target, s.r.sp),
+        else => {},
+    };
     return c.jump(s, target);
 }
 
