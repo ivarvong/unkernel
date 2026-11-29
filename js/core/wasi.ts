@@ -104,7 +104,10 @@ function realtimeNs(): bigint {
  * Atomics.waitAsync() is not raised (about 2.5 ms for 2 ms), so short idle
  * waits also wait on this word, which nothing changes. Null where a
  * SharedArrayBuffer or waitAsync is missing (a page that is not cross-origin
- * isolated): those wake late.
+ * isolated): those wake late. Also null in workerd (Cloudflare Workers): it
+ * settles a waitAsync outside the request's I/O context, where the idle
+ * wait's done() may not clear its timer; it threw there after marking the
+ * wait settled, so the wait never resolved and the guest stopped for good.
  */
 let shortWaitWord: Int32Array | null | undefined;
 const SHORT_WAIT_MS = 4;
@@ -112,7 +115,8 @@ const SHORT_WAIT_MS = 4;
 function shortWait(done: () => void, ms: number): void {
 	if (shortWaitWord === undefined) {
 		try {
-			shortWaitWord = typeof Atomics.waitAsync === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+			const workerd = (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === "Cloudflare-Workers";
+			shortWaitWord = typeof Atomics.waitAsync === "function" && !workerd ? new Int32Array(new SharedArrayBuffer(4)) : null;
 		} catch {
 			shortWaitWord = null;
 		}
