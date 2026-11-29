@@ -538,6 +538,8 @@ export class Kernel {
 
 	/** Queue an Ethernet frame for the guest's kwnet device. */
 	receiveFrame(frame: Uint8Array): void {
+		// A guest that never drains its rx queue grew it without bound: drop (TCP retransmits).
+		if (this.netRx.length >= 4096) return;
 		this.netRx.push(frame);
 		this.setIrqBits(1 << IRQ_NET);
 		this.wake();
@@ -768,6 +770,7 @@ export class Kernel {
 			},
 			wasm_driver_net_send(buf: bigint, len: bigint): bigint {
 				const p = Number(buf);
+				if (len > 65550n) return -22n; // one Ethernet frame (with GSO off); a guest len copied all of memory
 				k.opts.net?.send(k.u8().slice(p, p + Number(len)));
 				return len;
 			},

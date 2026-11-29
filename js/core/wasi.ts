@@ -243,6 +243,7 @@ export class WasiHost {
 	iovecs(iovs: number, n: number): Array<[number, number]> {
 		const dv = this.dv();
 		const out: Array<[number, number]> = [];
+		if (n > 1024) throw new RangeError(`iovec count ${n}`); // IOV_MAX; a guest 2^31 grew a host array to 1 GiB
 		for (let i = 0; i < n; i++) out.push([dv.getUint32(iovs + 8 * i, true), dv.getUint32(iovs + 8 * i + 4, true)]);
 		return out;
 	}
@@ -277,6 +278,7 @@ export class WasiHost {
 	subscriptions(inp: number, n: number): Subscription[] {
 		const dv = this.dv();
 		const subs: Subscription[] = [];
+		if (n > 4096) throw new RangeError(`poll_oneoff: ${n} subscriptions`);
 		for (let i = 0; i < n; i++) {
 			const b = inp + 48 * i;
 			const sub: Subscription = { userdata: dv.getBigUint64(b, true), tag: dv.getUint8(b + 8) };
@@ -405,7 +407,7 @@ export class WasiHost {
 				for (const [p, len] of w.iovecs(iovs, n)) {
 					if (!len) continue;
 					if (f.type === "stdout") k.consoleWrite(u8, p, len);
-					else w.stderr = (w.stderr + decoder.decode(u8.slice(p, p + len))).slice(-4096);
+					else w.stderr = (w.stderr + decoder.decode(u8.subarray(Math.max(p, p + len - 4096), p + len))).slice(-4096);
 					total += len;
 				}
 				w.dv().setUint32(nwritten, total, true);
@@ -473,6 +475,7 @@ export class WasiHost {
 				if (!d) return ERRNO.BADF;
 				if (d.type !== "dir") return ERRNO.NOTDIR;
 				if (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) return ERRNO.ROFS;
+				if (pathLen > 4096) return ERRNO.INVAL;
 				const name = decoder.decode(w.u8().slice(path, path + pathLen)).replace(/^(\.?\/)+/, "");
 				const data = d.files.get(name);
 				if (!data) return ERRNO.NOENT;

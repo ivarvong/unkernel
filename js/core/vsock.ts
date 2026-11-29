@@ -261,6 +261,8 @@ export class VsockDevice {
 				}
 				const n = len >>> 0;
 				const u8 = new Uint8Array(this.#memory().buffer);
+				// A guest length of 2^32-1 allocated 4 GiB on the host.
+				if (n > (64 << 10) + 4096 || (n && Number(data) + n > u8.length) || Number(hdr) + VSOCK_HEADER_SIZE > u8.length) return -22;
 				const pkt = new Uint8Array(VSOCK_HEADER_SIZE + n);
 				pkt.set(u8.subarray(Number(hdr), Number(hdr) + VSOCK_HEADER_SIZE));
 				if (n) pkt.set(u8.subarray(Number(data), Number(data) + n), VSOCK_HEADER_SIZE);

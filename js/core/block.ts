@@ -54,7 +54,9 @@ export const IRQ_BLOCK = 3;
 
 const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
-const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
+const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95, EINVAL = 22;
+/** Most bytes and segments in one guest READ or WRITE (Linux sends at most max_sectors_kb, 1 MiB by default). */
+const MAX_REQ_BYTES = 16 << 20, MAX_SEGS = 4096;
 const MAX_DEVS = 16;
 
 // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
@@ -207,16 +209,26 @@ export class BlockHost {
 		const nseg = dv.getUint32(p + 24, true);
 		const d = this.disks[dev];
 		if (!d) return -ENODEV;
+		// Only fields an op uses are checked: a FLUSH leaves the sector unset (off*512 is not a safe
+		// integer), and DISCARD/WRITE_ZEROES may cover far more than one transfer (bounded by the size check).
+		if (op !== OP_FLUSH && (!Number.isSafeInteger(off) || !Number.isSafeInteger(bytes))) return -EINVAL;
+		if ((op === OP_READ || op === OP_WRITE) && (bytes > MAX_REQ_BYTES || nseg > MAX_SEGS)) return -EINVAL;
 		if (op !== OP_FLUSH && off + bytes > d.size) return -EIO;
 
 		const views: Uint8Array[] = [];
 		if (op === OP_READ || op === OP_WRITE) {
 			const u8 = this.k.u8();
+			// The transfer is the segments, so they must add up to the `bytes` checked above and lie in
+			// guest memory (a {0, 2^48} segment with bytes 0 copied all of memory past the disk's end).
+			let sum = 0;
 			for (let i = 0; i < nseg; i++) {
 				const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
 				const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
+				if (l > bytes || a + l > u8.length) return -EINVAL;
+				sum += l;
 				views.push(u8.subarray(a, a + l));
 			}
+			if (sum !== bytes) return -EINVAL;
 		}
 
 		let r: unknown;

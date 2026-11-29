@@ -396,6 +396,7 @@ class TcpConn implements TcpEndpoint {
 			const room = seqDiff(this.sndWl, this.sndNxt);
 			if (unsent <= 0 || room <= 0) break;
 			const n = Math.min(unsent, room, this.mss);
+			if (n <= 0) break;
 			this.send(ACK | PSH, this.sndNxt, n);
 			this.sndNxt = seqAdd(this.sndNxt, n);
 			sent = true;
@@ -730,7 +731,8 @@ export class NetStack implements NetDevice {
 		const proto = f[23];
 		const src = dv.getUint32(26), dst = dv.getUint32(30);
 		const l4 = 14 + ihl;
-		const end = Math.min(f.length, total ? 14 + total : f.length);
+		if (total < ihl || ihl < 20) return; // a total length of 0 used to mean "the whole frame"
+		const end = Math.min(f.length, 14 + total);
 		if (end < l4) return;
 		const t = this.tunnel;
 		// The stack's own ranges never go to the tunnel; the rest it claims does, up or not, from
@@ -1181,7 +1183,8 @@ export class NetStack implements NetDevice {
 				const kind = f[i];
 				if (kind === 0) break;
 				if (kind === 1) { i++; continue; }
-				if (kind === 2) seg.mss = dv.getUint16(i + 2);
+				// A guest MSS of 0 made flush() send empty segments forever (host CPU and memory): clamp it.
+				if (kind === 2 && i + 4 <= l4 + hl) seg.mss = Math.max(64, Math.min(dv.getUint16(i + 2), 65495));
 				if (kind === 3) seg.wscale = Math.min(f[i + 2]!, 14);
 				i += Math.max(2, f[i + 1]!);
 			}
