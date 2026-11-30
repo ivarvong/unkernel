@@ -359,7 +359,7 @@ export interface CreateKernelOptions {
 	 * (with a log line). Default: off.
 	 */
 	profile?: boolean | ProfileOptions;
-	/** Forced telemetry (telemetry.ts; read it with telemetry()): armed at boot. Default: off. */
+	/** Forced telemetry (telemetry.ts; read it with telemetry()): armed at boot, and on snapshot restore if set. Default: off. */
 	telemetry?: TelemetryOptions;
 	/**
 	 * @internal Worker mode with the shared transport: the console ring the

@@ -38,7 +38,7 @@ import { ConsoleOrder, type CpuEndpoint, type CpuInit, type CpuMessage } from ".
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
-import { Telemetry, type TelemetryOptions } from "./telemetry.ts";
+import { Telemetry, telemetryOff, type TelemetryOptions } from "./telemetry.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
@@ -276,7 +276,7 @@ export interface KernelConfig {
 	flushOutput?: () => void;
 	/** Sample guest pcs (profile.ts): time samples need spawnSampler and a shared memory. */
 	profile?: ProfileOptions;
-	/** Forced telemetry (telemetry.ts): armed at boot; not for a restored snapshot. */
+	/** Forced telemetry (telemetry.ts): armed at boot, and re-armed after a snapshot restore. */
 	telemetry?: TelemetryOptions;
 	/** Start the time sampler's thread (Platform.spawnSampler). */
 	spawnSampler?: (init: SamplerInit) => SamplerHandle;
@@ -1444,10 +1444,10 @@ export class Kernel {
 			const p = new Profiler(this.opts.profile);
 			if (p.attach(this, this.opts.spawnSampler)) this.profiler = p;
 		} else if (restore) profileOff(this);
-		if (this.opts.telemetry && !restore) {
+		if (this.opts.telemetry) {
 			const t = new Telemetry(this.opts.telemetry);
-			if (t.attach(this)) this.telemetry = t;
-		}
+			if (t.attach(this, !!restore)) this.telemetry = t;
+		} else if (restore) telemetryOff(this);
 		const entry = restore ? "kw_resume" : "_start";
 		const start = WebAssembly.promising(ex[entry] as () => unknown);
 		this.bootTime = performance.now();
