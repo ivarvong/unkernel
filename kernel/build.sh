@@ -94,7 +94,8 @@
 #                  default options (the build id hashes the sources, not the library)
 #   KWEMU_JIT=0    build those libraries without the JIT tier (-Dkwemu-jit=false; the
 #                  kernel then imports no unkernel.kw_host_jit_*; ignored with KWEMU=).
-#                  Default 1
+#                  Default 1. Use 0 for the unkernel-worker bundle: workerd cannot
+#                  compile wasm from bytes, so the JIT hooks are unused there.
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
 #   JOBS=n         parallelism (default: nproc)
