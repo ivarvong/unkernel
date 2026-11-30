@@ -468,6 +468,8 @@ export class Kernel {
 	telemetry: Telemetry | null = null;
 	/** wasm_tel_clock calls (telemetry: a drain every 2048). */
 	telClockCalls = 0;
+	/** The record clock (wasm_tel_clock) now, in ns. */
+	telNowNs = (): number => (guestPeekMs() + this.wasi.monoOffset) * 1e6;
 
 	constructor(opts: KernelConfig) {
 		this.opts = opts;
@@ -1214,7 +1216,9 @@ export class Kernel {
 			// Every 2048 records it also drains the ring: the host's 20 ms timer alone can fall behind (a
 			// guest that rarely yields), and the ring then drops records.
 			wasm_tel_clock: (): bigint => {
-				if ((++k.telClockCalls & 2047) === 0) k.telemetry?.drain();
+				// and every 64 when the ring is past half full (kotel's DATA records are up to 4 KiB each)
+				const n = ++k.telClockCalls;
+				if ((n & 2047) === 0 || ((n & 63) === 0 && k.telemetry?.full())) k.telemetry?.drain();
 				return BigInt(Math.round((guestPeekMs() + k.wasi.monoOffset) * 1e6));
 			},
 			// SMP (CONFIG_SMP kernels import these).

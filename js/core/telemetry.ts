@@ -28,6 +28,11 @@ export interface TelemetryOptions {
 	keepLog?: boolean;
 	/** Samples the decoder keeps (the newest). Default 500000. */
 	maxSamples?: number;
+	/**
+	 * Live OpenTelemetry traces (kotel.ts): the kernel also copies the first bytes of every socket read
+	 * and write (DATA) and names the file of slow file calls (PATH); a kwtel version 2 kernel only.
+	 */
+	otel?: KotelOptions;
 }
 
 /** What Telemetry needs of the Kernel (kernel.ts). */
@@ -35,6 +40,8 @@ export interface TelemetryKernel {
 	memory: WebAssembly.Memory;
 	exports: WebAssembly.Exports | undefined;
 	log: (msg: string) => void;
+	/** The record clock now (guest monotonic ns), for kotel's Unix times. */
+	telNowNs?: () => number;
 }
 
 export interface TelemetryStats {
@@ -55,27 +62,30 @@ export interface TelemetryStats {
 }
 
 // struct kw_tel (asm/kwtel.h)
-const KW_TEL_VERSION = 1;
-const T_FLAGS = 4, T_PERIOD = 8, T_RING = 16, T_SIZE = 20, T_HEAD = 24, T_TAIL = 28, T_DROPPED = 32, T_ARMED = 36;
+/** 1: kprof; 2: also data_cap and path_ns (DATA and PATH records, for kotel). */
+const KW_TEL_VERSIONS = new Set([1, 2]);
+const T_FLAGS = 4, T_PERIOD = 8, T_RING = 16, T_SIZE = 20, T_HEAD = 24, T_TAIL = 28, T_DROPPED = 32, T_ARMED = 36, T_DATA_CAP = 40, T_PATH_NS = 44;
 const KW_TEL_ON = 1;
 export const TEL = {
 	PAD: 0, SAMPLE: 1, SWITCH: 2, EXEC: 3, MMAP: 4, SYS: 5, FAULT: 6, VM: 7, SOCK: 8, BLK: 9, CLONE: 10, EXIT: 11,
-	COUNTERS: 12, BOOT: 13,
+	COUNTERS: 12, BOOT: 13, DATA: 14, PATH: 15,
 	/** Host log only: a stack (u32 id, u32 n, u64 pc, u64 frames[n - 1]) and a sample that names one. */
 	STACK: 100, SAMPLE_REF: 101,
 } as const;
 const HDR = 16;
 import { TelDecoder } from "./kwtel-report.ts";
+import { Kotel, type KotelOptions } from "./kotel.ts";
 const DRAIN_MS = 20;
 /** arm64 syscalls kept out of the log: clock_gettime, gettimeofday, times, sched_yield. */
 const LOG_SKIP_SYS = new Set([113, 169, 153, 124]);
 
 /** The kernel's struct kw_tel, if it has one. */
-function telAddr(k: TelemetryKernel): number | undefined {
+function telAddr(k: TelemetryKernel): { addr: number; version: number } | undefined {
 	const g = k.exports?.kw_tel;
 	if (!(g instanceof WebAssembly.Global)) return undefined;
 	const addr = Number(g.value);
-	return new DataView(k.memory.buffer).getUint32(addr, true) === KW_TEL_VERSION ? addr : undefined;
+	const version = new DataView(k.memory.buffer).getUint32(addr, true);
+	return KW_TEL_VERSIONS.has(version) ? { addr, version } : undefined;
 }
 
 export class Telemetry {
@@ -92,6 +102,10 @@ export class Telemetry {
 	ended = false;
 	keepLog: boolean;
 	decoder: TelDecoder;
+	/** Live traces (TelemetryOptions.otel), once attached to a kernel that can feed them. */
+	kotel: Kotel | undefined;
+	otelOpts: KotelOptions | undefined;
+	version = 0;
 
 	constructor(opts: TelemetryOptions) {
 		this.keepLog = opts.keepLog ?? true;
@@ -100,20 +114,30 @@ export class Telemetry {
 		if (this.period && this.period < 1000) this.period = 1000;
 		this.maxBytes = Math.max(1 << 20, Number(opts.maxBytes ?? 256 * 1048576));
 		this.cur = new Uint8Array(1 << 20);
+		this.otelOpts = opts.otel;
 		this.st = { period: this.period, armed: false, records: 0, samples: 0, stacks: 0, bytes: 0, dropped: 0, cut: 0, drains: 0, maxRingFill: 0, skippedSys: 0 };
 	}
 
 	/** Before _start: ask the kernel to arm it. False if this kernel has no kwtel. */
 	attach(k: TelemetryKernel): boolean {
-		const addr = telAddr(k);
-		if (addr === undefined) {
+		const at = telAddr(k);
+		if (at === undefined) {
 			k.log("[host] telemetry: this kernel has no kwtel (kw_tel); nothing is recorded");
 			return false;
 		}
+		const addr = at.addr;
 		this.k = k;
 		this.addr = addr;
+		this.version = at.version;
 		const dv = new DataView(k.memory.buffer);
 		dv.setBigUint64(addr + T_PERIOD, BigInt(this.period), true);
+		if (this.otelOpts) {
+			if (at.version >= 2) {
+				this.kotel = new Kotel({ guestNowNs: k.telNowNs, ...this.otelOpts });
+				dv.setUint32(addr + T_DATA_CAP, Math.max(0, Math.min(4096, Math.floor(this.kotel.o.dataCap))), true);
+				dv.setUint32(addr + T_PATH_NS, Math.max(0, Math.floor(this.kotel.o.fileIoMs * 1e6)), true);
+			} else k.log("[host] telemetry: this kernel's kwtel has no DATA records (version 1); no traces");
+		}
 		dv.setUint32(addr + T_FLAGS, KW_TEL_ON, true);
 		this.timer = setInterval(() => this.drain(), DRAIN_MS);
 		(this.timer as { unref?: () => void }).unref?.();
@@ -125,6 +149,7 @@ export class Telemetry {
 		if (!this.k || this.ended) return;
 		this.drain();
 		this.ended = true;
+		void this.kotel?.close();
 		clearInterval(this.timer);
 		this.timer = undefined;
 	}
@@ -190,6 +215,7 @@ export class Telemetry {
 			}
 			this.st.records++;
 			this.decoder.feed(dv, p);
+			this.kotel?.feed(dv, p);
 			if (type === TEL.SAMPLE) this.st.samples++;
 			if (!this.keepLog) { /* decoder only */ }
 			// Clock and yield calls stay out of the log (a guest spinning on clock_gettime makes millions); counted.
@@ -200,6 +226,15 @@ export class Telemetry {
 			len = 0;
 		}
 		dv.setUint32(a + T_TAIL, tail, true);
+		this.kotel?.tick();
+	}
+
+	/** The ring is over half full (wasm_tel_clock asks between drains: DATA records fill it fast). */
+	full(): boolean {
+		const k = this.k;
+		if (!k) return false;
+		const dv = new DataView(k.memory.buffer);
+		return ((dv.getUint32(this.addr + T_HEAD, true) - dv.getUint32(this.addr + T_TAIL, true)) >>> 0) > dv.getUint32(this.addr + T_SIZE, true) / 2;
 	}
 
 	/**
