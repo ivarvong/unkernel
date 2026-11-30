@@ -1214,8 +1214,12 @@ export class Kernel {
 			// Every 2048 records it also drains the ring: the host's 20 ms timer alone can fall behind (a
 			// guest that rarely yields), and the ring then drops records.
 			wasm_tel_clock: (): bigint => {
+				const ts = BigInt(Math.round((guestPeekMs() + k.wasi.monoOffset) * 1e6));
+				// Instrumented raw_copy_from_user (offline wasm patch exporting kw_tel_cfu_* globals)
+				// stashes the destination and sets kw_tel_cfu_on before this call, so the host can copy the payload.
+				k.telemetry?.noteCopyFromUser(ts);
 				if ((++k.telClockCalls & 2047) === 0) k.telemetry?.drain();
-				return BigInt(Math.round((guestPeekMs() + k.wasi.monoOffset) * 1e6));
+				return ts;
 			},
 			// SMP (CONFIG_SMP kernels import these).
 			wasm_init_flag(): bigint {

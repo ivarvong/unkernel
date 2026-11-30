@@ -54,6 +54,19 @@ export interface TelemetryStats {
 	skippedSys: number;
 }
 
+/** One raw_copy_from_user that completed, captured when the wrapper pokes wasm_tel_clock. */
+export interface TelCopy {
+	/** wasm_tel_clock ns (the same clock kwtel SYS/SOCK records use). */
+	ts: number;
+	/** Bytes successfully copied (n - remaining). */
+	n: number;
+	/** raw_copy_from_user's return (bytes not copied). */
+	ret: number;
+	bytes: Uint8Array;
+	truncated: boolean;
+}
+
+
 // struct kw_tel (asm/kwtel.h)
 const KW_TEL_VERSION = 1;
 const T_FLAGS = 4, T_PERIOD = 8, T_RING = 16, T_SIZE = 20, T_HEAD = 24, T_TAIL = 28, T_DROPPED = 32, T_ARMED = 36;
@@ -92,10 +105,20 @@ export class Telemetry {
 	ended = false;
 	keepLog: boolean;
 	decoder: TelDecoder;
+	/** Host-side write payloads (raw_copy_from_user), newest last. */
+	copies: TelCopy[] = [];
+	copiesBytes = 0;
+	copiesDropped = 0;
+	/** Most payload bytes kept across all copies. */
+	maxCopyBytes: number;
+	/** Most bytes kept of one copy. */
+	maxOneCopy: number;
 
 	constructor(opts: TelemetryOptions) {
 		this.keepLog = opts.keepLog ?? true;
 		this.decoder = new TelDecoder(Math.max(1000, Number(opts.maxSamples ?? 500_000)));
+		this.maxCopyBytes = Math.max(1 << 20, Number((opts as TelemetryOptions & { maxCopyBytes?: number }).maxCopyBytes ?? 64 * 1048576));
+		this.maxOneCopy = Math.max(4096, Number((opts as TelemetryOptions & { maxOneCopy?: number }).maxOneCopy ?? 256 * 1024));
 		this.period = Math.max(0, Math.floor(Number(opts.period ?? 100_000) || 0));
 		if (this.period && this.period < 1000) this.period = 1000;
 		this.maxBytes = Math.max(1 << 20, Number(opts.maxBytes ?? 256 * 1048576));
@@ -260,5 +283,54 @@ export class Telemetry {
 
 	stats(): TelemetryStats {
 		return { ...this.st };
+	}
+
+	/**
+	 * Called from wasm_tel_clock when the instrumented raw_copy_from_user
+	 * wrapper has set kw_tel_cfu_on. The destination (`to`) is a kernel
+	 * pointer in wasm linear memory and already holds the copied bytes.
+	 */
+	noteCopyFromUser(ts: bigint): void {
+		const k = this.k;
+		if (!k) return;
+		const ex = k.exports as Record<string, unknown> | undefined;
+		const on = ex?.kw_tel_cfu_on;
+		if (!(on instanceof WebAssembly.Global) || !on.value) return;
+		on.value = 0;
+		const gTo = ex?.kw_tel_cfu_to, gN = ex?.kw_tel_cfu_n, gRet = ex?.kw_tel_cfu_ret;
+		if (!(gTo instanceof WebAssembly.Global) || !(gN instanceof WebAssembly.Global) || !(gRet instanceof WebAssembly.Global)) return;
+		const to = BigInt.asUintN(32, BigInt(gTo.value as bigint | number));
+		const n = Number(gN.value);
+		const rem = Number(gRet.value);
+		const copied = n - rem;
+		if (!Number.isFinite(copied) || copied <= 0) return;
+		const keep = Math.min(copied, this.maxOneCopy);
+		if (this.copiesBytes + keep > this.maxCopyBytes) {
+			this.copiesDropped++;
+			return;
+		}
+		const mem = new Uint8Array(k.memory.buffer);
+		const off = Number(to);
+		if (off < 0 || off + keep > mem.length) return;
+		const bytes = mem.slice(off, off + keep);
+		this.copies.push({ ts: Number(ts), n: copied, ret: rem, bytes, truncated: keep < copied });
+		this.copiesBytes += keep;
+	}
+
+	/** Drop the kept log and copy payloads (the kernel ring is not reset). */
+	clear(): void {
+		this.drain();
+		this.chunks = [];
+		this.cur = new Uint8Array(1 << 20);
+		this.pos = 0;
+		this.stacks = new Map();
+		this.st.bytes = 0;
+		this.st.records = 0;
+		this.st.samples = 0;
+		this.st.stacks = 0;
+		this.st.cut = 0;
+		this.copies = [];
+		this.copiesBytes = 0;
+		this.copiesDropped = 0;
 	}
 }
