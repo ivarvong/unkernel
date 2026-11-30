@@ -832,6 +832,16 @@ pnpm install && pnpm dev   # the web page at http://localhost:8080
 zig build test          # emulator tests
 ```
 
+The [unkernel-worker](https://github.com/ivarvong/unkernel-worker) bundle is the UP kernel only, with the JIT compiled out (workerd cannot compile wasm from bytes at runtime, so the JIT hooks are unused there):
+
+```sh
+KWEMU_JIT=0 KW_SMP=0 kernel/build.sh kernel    # one target per invocation
+KWEMU_JIT=0 KW_SMP=0 kernel/build.sh datadisk
+KWEMU_JIT=0 KW_SMP=0 kernel/build.sh base      # writes vendor/build/bundle/unkernel.wasm
+```
+
+Hosts that can JIT (the CLI, the browser page) should keep the default `KWEMU_JIT=1`. `./setup.sh` follows `KWEMU_JIT` the same way.
+
 The build makes the kernel bundle `vendor/build/bundle/unkernel.wasm` and
 the distro images `vendor/build/distro/{alpine,debian}.erofs` with their
 index `distros.json`; a source checkout uses those and never downloads
