@@ -94,7 +94,8 @@
 #                  default options (the build id hashes the sources, not the library)
 #   KWEMU_JIT=0    build those libraries without the JIT tier (-Dkwemu-jit=false; the
 #                  kernel then imports no unkernel.kw_host_jit_*; ignored with KWEMU=).
-#                  Default 1
+#                  Default 1. Use 0 for the unkernel-worker bundle: workerd cannot
+#                  compile wasm from bytes, so the JIT hooks are unused there.
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
 #   JOBS=n         parallelism (default: nproc)
@@ -225,6 +226,21 @@ prepare_kernel_tree() {
 kwemu_jit_flag() {
 	if [ "${KWEMU_JIT:-1}" = 0 ]; then echo -Dkwemu-jit=false; else echo -Dkwemu-jit=true; fi
 }
+kwemu_aot_flag() {
+	if [ "${KWEMU_AOT:-0}" = 1 ]; then echo -Dkwemu-aot=true; else echo -Dkwemu-aot=false; fi
+}
+
+# Extra wasm-ld export flags, only when the matching kwemu feature is on.
+# They are not in the Linux patch Makefile, so a default (AOT off, stats off)
+# link command stays the one that produced the shipped JIT=0 kernel.
+kwemu_vmlinux_exports() {
+	if [ "${KWEMU_STATS:-0}" != 0 ]; then
+		printf '%s' " --export-if-defined=kw_hot_ptr --export-if-defined=kw_hot_bytes --export-if-defined=kw_hot_reset --export-if-defined=kw_hot_bodies_ptr --export-if-defined=kw_hot_nbody"
+	fi
+	if [ "${KWEMU_AOT:-0}" = 1 ]; then
+		printf '%s' " --export-if-defined=kw_aot_stats_ptr --export-if-defined=kw_aot_stats_bytes --export-if-defined=kw_aot_reset --export-if-defined=kw_aot_arm"
+	fi
+}
 
 # kwemu_obj up|smp: the kwemu library to link into that kernel (empty for
 # the stub). The SMP kernel's is built with atomics (kernel.md, SMP), into
@@ -247,7 +263,7 @@ kwemu_obj() {
 		# Always run it: zig build is incremental and keeps libkwemu.a current
 		# (also after a `zig build` or `zig build test` without the JIT option).
 		need_zig
-		(cd "$root" && "$zig" build "$(kwemu_jit_flag)" "${flags[@]}" --prefix "$prefix" >&2) || return 1
+		(cd "$root" && "$zig" build "$(kwemu_jit_flag)" "$(kwemu_aot_flag)" "${flags[@]}" --prefix "$prefix" >&2) || return 1
 		k="$prefix/lib/libkwemu.a"
 	fi
 	if [ ! -f "$k" ]; then
@@ -285,7 +301,7 @@ kernel_stamps() {
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
-			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
+			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}$([ "${KWEMU_AOT:-0}" = 1 ] && printf ' aot 1')"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({
@@ -344,6 +360,11 @@ build_kernel() {
 	local make_cmd=(make -C "$ksrc" O="$out" ARCH=wasm
 		LLVM="$root/kernel/tools/fake-llvm/" REAL_LLVM="$toolchain/"
 		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU="$kwemu")
+	local extra_exp
+	extra_exp="$(kwemu_vmlinux_exports)"
+	if [ -n "$extra_exp" ]; then
+		make_cmd+=("LDFLAGS_vmlinux+=$extra_exp")
+	fi
 	# The wrapper (python3) and Kbuild find clang/wasm-ld through REAL_LLVM.
 	mkdir -p "$out"
 	# (Re)configure when there is no .config or a fragment changed since, and

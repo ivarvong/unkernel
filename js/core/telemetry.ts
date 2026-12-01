@@ -80,7 +80,7 @@ const DRAIN_MS = 20;
 const LOG_SKIP_SYS = new Set([113, 169, 153, 124]);
 
 /** The kernel's struct kw_tel, if it has one. */
-function telAddr(k: TelemetryKernel): { addr: number; version: number } | undefined {
+export function telAddr(k: TelemetryKernel): { addr: number; version: number } | undefined {
 	const g = k.exports?.kw_tel;
 	if (!(g instanceof WebAssembly.Global)) return undefined;
 	const addr = Number(g.value);
@@ -88,11 +88,19 @@ function telAddr(k: TelemetryKernel): { addr: number; version: number } | undefi
 	return KW_TEL_VERSIONS.has(version) ? { addr, version } : undefined;
 }
 
+/** A restored snapshot that was recording: clear KW_TEL_ON so the ring is not filled with no host drain. */
+export function telemetryOff(k: TelemetryKernel): void {
+	const at = telAddr(k);
+	if (at !== undefined) new DataView(k.memory.buffer).setUint32(at.addr + T_FLAGS, 0, true);
+}
+
 export class Telemetry {
 	period: number;
 	maxBytes: number;
 	k: TelemetryKernel | undefined;
 	addr = 0;
+	/** T_DROPPED when this host attached (a restored kernel's count includes earlier hops). */
+	dropBase = 0;
 	timer: ReturnType<typeof setInterval> | undefined;
 	chunks: Uint8Array[] = [];
 	cur: Uint8Array;
@@ -118,18 +126,38 @@ export class Telemetry {
 		this.st = { period: this.period, armed: false, records: 0, samples: 0, stacks: 0, bytes: 0, dropped: 0, cut: 0, drains: 0, maxRingFill: 0, skippedSys: 0 };
 	}
 
-	/** Before _start: ask the kernel to arm it. False if this kernel has no kwtel. */
-	attach(k: TelemetryKernel): boolean {
+	/**
+	 * Ask the kernel to record. Before `_start` the host sets KW_TEL_ON and the
+	 * period; the kernel allocates the ring at boot. On a snapshot restore
+	 * (`restore: true`) the ring already exists if it was armed at the original
+	 * boot: keep it, skip unread records from the previous incarnation so this
+	 * host log starts clean, and do not re-allocate. False if this kernel has
+	 * no kwtel, or a restored snapshot was never armed (the ring is only
+	 * allocated at boot).
+	 */
+	attach(k: TelemetryKernel, restore = false): boolean {
 		const at = telAddr(k);
 		if (at === undefined) {
 			k.log("[host] telemetry: this kernel has no kwtel (kw_tel); nothing is recorded");
 			return false;
 		}
 		const addr = at.addr;
+		const dv = new DataView(k.memory.buffer);
+		if (restore) {
+			const armed = dv.getUint32(addr + T_ARMED, true);
+			const ring = dv.getUint32(addr + T_RING, true);
+			if (!armed || !ring) {
+				k.log("[host] telemetry: restored snapshot has no kwtel ring (it was not armed at boot); nothing is recorded");
+				return false;
+			}
+			// Do not zero T_RING / T_ARMED / T_SIZE: the guest already allocated the ring.
+			const head = dv.getUint32(addr + T_HEAD, true);
+			dv.setUint32(addr + T_TAIL, head, true);
+			this.dropBase = dv.getUint32(addr + T_DROPPED, true);
+		}
 		this.k = k;
 		this.addr = addr;
 		this.version = at.version;
-		const dv = new DataView(k.memory.buffer);
 		dv.setBigUint64(addr + T_PERIOD, BigInt(this.period), true);
 		if (this.otelOpts) {
 			if (at.version >= 2) {
@@ -194,7 +222,7 @@ export class Telemetry {
 		const size = dv.getUint32(a + T_SIZE, true);
 		const head = dv.getUint32(a + T_HEAD, true);
 		let tail = dv.getUint32(a + T_TAIL, true);
-		this.st.dropped = dv.getUint32(a + T_DROPPED, true);
+		this.st.dropped = dv.getUint32(a + T_DROPPED, true) - this.dropBase;
 		this.st.drains++;
 		const fill = (head - tail) >>> 0;
 		if (fill > this.st.maxRingFill) this.st.maxRingFill = fill;
@@ -295,5 +323,19 @@ export class Telemetry {
 
 	stats(): TelemetryStats {
 		return { ...this.st };
+	}
+
+	/** Drop the kept log (the kernel ring is not reset), e.g. to bracket one request. */
+	clear(): void {
+		this.drain();
+		this.chunks = [];
+		this.cur = new Uint8Array(1 << 20);
+		this.pos = 0;
+		this.stacks = new Map();
+		this.st.bytes = 0;
+		this.st.records = 0;
+		this.st.samples = 0;
+		this.st.stacks = 0;
+		this.st.cut = 0;
 	}
 }

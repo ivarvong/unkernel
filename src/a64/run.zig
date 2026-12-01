@@ -11,6 +11,8 @@
 const std = @import("std");
 const core = @import("../cpu/core.zig");
 const kwemu = @import("../emu/kwemu.zig");
+const hot = @import("../emu/hot.zig");
+const aot = @import("../emu/aot.zig");
 const c = @import("common.zig");
 const decode = @import("decode.zig");
 const branch = @import("branch.zig");
@@ -150,6 +152,19 @@ pub fn exportAbi() void {
     if (kwemu.stats_on) @export(&kw_debug_stats, .{ .name = "kw_debug_stats" });
     if (kwemu.stats_on and @import("../emu/jitcore.zig").enabled)
         @export(&kwemu.kw_debug_cpu_of_jit_buf, .{ .name = "kw_debug_cpu_of_jit_buf" });
+    if (kwemu.stats_on) {
+        @export(&hot.kw_hot_ptr, .{ .name = "kw_hot_ptr" });
+        @export(&hot.kw_hot_bytes, .{ .name = "kw_hot_bytes" });
+        @export(&hot.kw_hot_reset, .{ .name = "kw_hot_reset" });
+        @export(&hot.kw_hot_bodies_ptr, .{ .name = "kw_hot_bodies_ptr" });
+        @export(&hot.kw_hot_nbody, .{ .name = "kw_hot_nbody" });
+    }
+    if (aot.enabled) {
+        @export(&aot.kw_aot_stats_ptr, .{ .name = "kw_aot_stats_ptr" });
+        @export(&aot.kw_aot_stats_bytes, .{ .name = "kw_aot_stats_bytes" });
+        @export(&aot.kw_aot_reset, .{ .name = "kw_aot_reset" });
+        @export(&aot.kw_aot_arm, .{ .name = "kw_aot_arm" });
+    }
 }
 
 fn kw_debug_run_ref(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
