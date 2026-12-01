@@ -22,9 +22,11 @@ export interface AotStats {
 	hops: number;
 }
 
+type AotEnter = (id: bigint, x: bigint, cpu: bigint, irqp: bigint, jl: bigint) => bigint;
+
 export class AotHost {
 	readonly opts: AotOptions;
-	#enter: ((id: bigint, x: bigint, cpu: bigint, irqp: bigint, jl: bigint) => bigint) | undefined;
+	#enter: AotEnter | undefined;
 	#hops: WebAssembly.Global | undefined;
 	#instMs = 0;
 	stats: AotStats;
@@ -48,7 +50,7 @@ export class AotHost {
 		const inst = new WebAssembly.Instance(this.opts.module, { env: { memory } });
 		const enter = inst.exports.enter;
 		if (typeof enter !== "function") throw new Error("aot module exports no enter");
-		this.#enter = enter as typeof this.#enter;
+		this.#enter = enter as AotEnter;
 		this.#hops = inst.exports.hops as WebAssembly.Global | undefined;
 		if (this.#hops && this.#hops.value !== undefined) this.#hops.value = 0n;
 		this.#instMs = Date.now() - t0;
