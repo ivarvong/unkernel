@@ -38,7 +38,7 @@ function fakeKernel(init: { armed?: boolean; head?: number; tail?: number; dropp
 
 test("telAddr reads the versioned kw_tel export", () => {
 	const { k } = fakeKernel();
-	assert.equal(telAddr(k), STRUCT);
+	assert.deepEqual(telAddr(k), { addr: STRUCT, version: KW_TEL_VERSION });
 });
 
 test("attach before boot sets KW_TEL_ON and the period, and does not invent a ring", () => {
