@@ -27,6 +27,8 @@ const kwemu = @import("../emu/kwemu.zig");
 const jc = @import("../emu/jitcore.zig");
 const jit = @import("jit/emit.zig");
 const tel = @import("tel.zig");
+const hot = @import("../emu/hot.zig");
+const aot = @import("../emu/aot.zig");
 const Op = ops.Op;
 const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
@@ -277,7 +279,10 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
 pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     const start = cpu.budget;
     var left = start;
+    var heat_b: if (kwemu.stats_on) ?*const Block else void = if (kwemu.stats_on) null else {};
+    var heat_left: if (kwemu.stats_on) u64 else void = if (kwemu.stats_on) 0 else {};
     defer {
+        if (comptime kwemu.stats_on) if (heat_b) |hb| hot.note(cpu, hb, heat_left - left);
         cpu.budget = left;
         cpu.icount +%= start - left;
     }
@@ -297,6 +302,12 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     var xk: u32 = 0;
     var xb: *const Block = undefined;
     while (true) {
+        if (comptime kwemu.stats_on) {
+            if (heat_b) |hb| {
+                hot.note(cpu, hb, heat_left - left);
+                heat_b = null;
+            }
+        }
         if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
         const b = cpu.lookupIn(Blocks, regs.pc) catch |e| return switch (e) {
             error.Misaligned => event(cpu, .misaligned, 0, regs.pc, 0),
@@ -315,6 +326,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         if (b.ninsn > left and cpu.priv.a64.tel_soft != 0) return stopEvent(cpu, .budget, .budget, 0);
         if (b.ninsn > left) {
             // Single-step: the budget ends inside this block.
+            if (comptime kwemu.stats_on) {
+                heat_b = b;
+                heat_left = left;
+            }
             kwemu.count(cpu, "single_steps", 1);
             const e = decode.step(s) catch {
                 cpu.priv.smc = 0;
@@ -341,6 +356,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         }
         kwemu.count(cpu, "blocks", 1);
         kwemu.count(cpu, "block_insns", b.ninsn);
+        if (comptime kwemu.stats_on) {
+            heat_b = b;
+            heat_left = left;
+        }
         left -= b.ninsn;
         var blk = b;
         var first: [*]const Op = arena + cpu.opIndex(blk.op);
@@ -348,6 +367,24 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         // Budget runOps may spend on further self-loop passes.
         var cap = left;
         if (kwemu.stats_on) axReason(cpu, Ax.never);
+        if (aot.enabled) {
+            if (aot.tryEnter(cpu, blk, x, left, cpu.aotKey(blk.pc))) |got| {
+                const jl = @min(left, jc.max_jl);
+                const ret = got.ret;
+                left = left - jl + (ret >> 8);
+                aot.noteRet(ret, got.nops, got.ninsn, jl);
+                const code: u32 = @intCast(ret & 0xff);
+                if (code >= jc.code_done) {
+                    if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
+                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    _ = epochCheck(cpu);
+                    continue;
+                }
+                // Handed back before op `code`: the ops finish the pass.
+                o = first + code;
+                cap = 0;
+            }
+        }
         if (jc.enabled) {
             const go = jit.C.ready(cpu, blk);
             if (go == .again) {
@@ -355,6 +392,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 // be gone. Nothing of it ran; take it back and look it up
                 // again (jitcore.zig, windowClose).
                 left += blk.ninsn;
+                if (comptime kwemu.stats_on) heat_b = null;
                 continue;
             }
             if (go == .compiled) {

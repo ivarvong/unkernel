@@ -842,6 +842,8 @@ KWEMU_JIT=0 KW_SMP=0 kernel/build.sh base      # writes vendor/build/bundle/unke
 
 Hosts that can JIT (the CLI, the browser page) should keep the default `KWEMU_JIT=1`. `./setup.sh` follows `KWEMU_JIT` the same way.
 
+`KWEMU_AOT=1` (Zig `-Dkwemu-aot`, off by default) links optional hooks that dispatch into a bundled, offline-translated wasm module of hot guest blocks. `KWEMU_STATS=1` also exports a heat recorder (`src/emu/hot.zig`) used to pick that corpus. Both are off in a default build. With the same `KBUILD_BUILD_*` stamps, that kernel's code, data, and exports match a pre-flag JIT=0 kernel; only the wasm name section differs (Zig `__anon_` counters). The measured prototype, and why it was not shipped as a CPU win, is in [unkernel-worker/hillclimb](https://github.com/ivarvong/unkernel-worker/tree/main/hillclimb).
+
 The build makes the kernel bundle `vendor/build/bundle/unkernel.wasm` and
 the distro images `vendor/build/distro/{alpine,debian}.erofs` with their
 index `distros.json`; a source checkout uses those and never downloads

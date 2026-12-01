@@ -40,6 +40,7 @@ import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
 import { Telemetry, telemetryOff, type TelemetryOptions } from "./telemetry.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
+import { AotHost, type AotOptions } from "./aot.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
 import { ShmDevice } from "./shm.ts";
@@ -242,6 +243,12 @@ export interface KernelConfig {
 	 */
 	jit?: boolean;
 	/**
+	 * Bundled AOT module (src/emu/aot.zig): compiled at isolate start,
+	 * instantiated here on the kernel's memory. Optional; a kernel built
+	 * without -Dkwemu-aot ignores it.
+	 */
+	aot?: AotOptions;
+	/**
 	 * Resume this snapshot (snapshot()) instead of booting: same kernel
 	 * build, memory size and type, and as many CPUs (`cpus`, which an SMP
 	 * snapshot needs the platform to start). initrd and cmdline are ignored.
@@ -391,6 +398,7 @@ export class Kernel {
 	block: BlockHost;
 	/** kwemu's JIT host (kw_host_jit_* imports); counters in jit.stats. */
 	jit: JitHost;
+	aot: AotHost | undefined;
 	netRx: Uint8Array[];
 	/** kwfb's host side: where the guest's pixels are, if anywhere. */
 	display: DisplayHost;
@@ -516,6 +524,7 @@ export class Kernel {
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
 		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
+		this.aot = opts.aot ? new AotHost(opts.aot) : undefined;
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });
 		this.evdev = new InputHost({ enabled: !!opts.display, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_INPUT), onChange: opts.onInput });
@@ -1284,6 +1293,7 @@ export class Kernel {
 			env: { memory: this.memory },
 			unkernel,
 			wasi_snapshot_preview1: this.wasi.imports(),
+			...(this.aot ? { aot: this.aot.imports() } : {}),
 		};
 
 		// Any other import is a kernel bug (undefined symbol); fail loudly.
@@ -1380,6 +1390,7 @@ export class Kernel {
 			files: initrd?.length ? { initrd } : {},
 		});
 
+		this.aot?.attach(this.memory);
 		this.onStage("instantiate");
 		// The JS API does not show whether the memory import is shared (a
 		// kernel linked with --shared-memory), so that is a guess
@@ -1410,6 +1421,7 @@ export class Kernel {
 				if (memory64 !== this.memory64) this.log(`[host] memory type guess was wrong (${e.message}); using a ${memory64 ? "64" : "32"}-bit memory`);
 				this.memory64 = memory64;
 				this.sharedMemory = shared;
+				this.aot?.attach(this.memory);
 			}
 		}
 		const ex = (this.exports = instance.exports);

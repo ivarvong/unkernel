@@ -56,8 +56,9 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const aot = b.option(bool, "kwemu-aot", "kwemu: bundled AOT dispatch (aot.zig; default: false)") orelse false;
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed, aot);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed, aot);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -127,6 +128,22 @@ pub fn build(b: *std.Build) void {
     harness_jit.export_table = true;
     harness_jit.root_module.linkLibrary(lib_wasm_jit);
     b.installArtifact(harness_jit); // zig-out/bin/kwemu-harness-jit.wasm
+    // Offline AOT emitter: wasm64 + JIT. Opt-in (`zig build aot-emit`), not
+    // part of the default install, so a default kernel build does not emit it.
+    const aot_emit = b.addExecutable(.{
+        .name = "aot-emit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/aot_emit.zig"),
+            .target = wasm64,
+            .optimize = lib_optimize,
+            .strip = lib_optimize != .Debug,
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod } },
+        }),
+    });
+    aot_emit.entry = .disabled;
+    aot_emit.rdynamic = true;
+    const aot_emit_step = b.step("aot-emit", "Build the offline AOT emitter (wasm64)");
+    aot_emit_step.dependOn(&b.addInstallArtifact(aot_emit, .{}).step);
     // The object a kernel links with the JIT (kernel/build.sh's default), so
     // that test/a64-test.mjs can check its imports too.
     const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod) });
@@ -215,7 +232,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&a64_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64, aot: bool) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
@@ -224,6 +241,7 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     o.addOption(bool, "jit", jit);
     o.addOption(u32, "jit_threshold", jit_threshold);
     o.addOption(u32, "jit_grow", jit_grow);
+    o.addOption(bool, "aot", aot);
     return o.createModule();
 }
 
