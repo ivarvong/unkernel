@@ -158,6 +158,11 @@ export interface CreateKernelOptions {
 	 */
 	jit?: boolean;
 	/**
+	 * Bundled AOT module, instantiated on the kernel's memory at boot
+	 * (js/core/aot.ts). A kernel built without -Dkwemu-aot ignores it.
+	 */
+	aot?: { module: WebAssembly.Module; enabled?: boolean };
+	/**
 	 * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
 	 * platform that starts CPU threads (Platform.spawnCpu: Node, and browsers
@@ -1317,6 +1322,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			jit: opts.jit,
+			aot: opts.aot,
 			cpus: opts.cpus,
 			spawnCpu: platform.spawnCpu,
 			whyNoCpus: platform.whyNoCpus,

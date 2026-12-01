@@ -136,6 +136,7 @@ const mark_wild = std.math.maxInt(u64);
 
 const a64_state = @import("../a64/state.zig");
 const a64_tier = @import("../a64/tier.zig");
+const aot = @import("aot.zig");
 /// One slot of the op arena; the ISA views the arena as its own 16-byte
 /// op type (`opArena`).
 pub const Slot = extern struct { lo: u64, hi: u64 };
@@ -361,13 +362,20 @@ pub const Cpu = extern struct {
     pub fn icInvalidate(self: *Cpu, va: u64) void {
         const vpn = va >> page_shift;
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
-            if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
+            if (e.tag == vpn and e.gen != 0) {
+                e.gen = self.newGen();
+                if (comptime aot.enabled) e._pad = aot.clearKey();
+            }
         }
         if (self.hostPageOf(va)) |page| {
             if (self.isMarked(page)) {
                 for (&self.priv.tlb_x) |*e| {
-                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
+                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                        e.gen = self.newGen();
+                        if (comptime aot.enabled) e._pad = aot.clearKey();
+                    }
                 }
+                if (comptime aot.enabled) aot.onInvalidate();
             }
         }
         self.priv.smc = 1;
@@ -471,7 +479,10 @@ pub const Cpu = extern struct {
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
                 if (x[0].tag != invalid_tag) x[1] = x[0];
-                x[0] = .{ .tag = vpn, .add = add, .gen = self.newGen() };
+                x[0] = if (comptime aot.enabled)
+                    .{ .tag = vpn, .add = add, .gen = self.newGen(), ._pad = aot.pageKey(host) }
+                else
+                    .{ .tag = vpn, .add = add, .gen = self.newGen() };
             },
         }
         return host;
@@ -504,6 +515,15 @@ pub const Cpu = extern struct {
     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
     pub fn execGenOf(self: *Cpu, pc: u64) u64 {
         return self.execGen(pc);
+    }
+
+    /// AOT page key stashed on the exec-TLB fill of pc's page (0 if none).
+    pub fn aotKey(self: *Cpu, pc: u64) u64 {
+        const vpn = pc >> page_shift;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+        if (x[0].tag == vpn) return x[0]._pad;
+        if (x[1].tag == vpn) return x[1]._pad;
+        return 0;
     }
 
     /// Host address of `va` for a write of `len` bytes that stays in the
@@ -599,9 +619,12 @@ pub const Cpu = extern struct {
         if (m.mask & bits != 0) {
             m.mask &= ~bits;
             for (&self.priv.tlb_x) |*e| {
-                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
+                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page)) {
                     e.gen = self.newGen();
+                    if (comptime aot.enabled) e._pad = aot.clearKey();
+                }
             }
+            if (comptime aot.enabled) aot.onInvalidate();
             self.priv.smc = 1;
         }
         return m.mask != 0;
@@ -968,6 +991,7 @@ pub fn clearReservation(cpu: *Cpu) void {
 /// ask the new host for its JIT, then drop every decoded block.
 pub fn hostReset(cpu: *Cpu) void {
     if (jc.enabled) jc.forgetHost(cpu);
+    if (comptime aot.enabled) aot.resetHost();
     cpu.resetCache();
 }
 
