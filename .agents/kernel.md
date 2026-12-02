@@ -422,6 +422,33 @@ MTE, PAC, BTI, GCS or POE.
   modules, swap or kallsyms (config.md).
   A wasm trap in the kernel ends the session.
 
+## Wasm-native processes
+
+`arch/wasm/kernel/kwnative.c` (the patch "wasm: run wasm-native processes")
+and `js/core/native.ts`. Off unless the host passes `native` to
+createKernel; then the first entry to user mode after an exec asks the
+host (`wasm_native_lookup`) whether it has a program for the ELF's GNU
+build-id. If so the task never enters kwemu: `user_mode_loop()` calls
+`wasm_native_run()` (JSPI), the host runs its program on a stack of its
+own until that makes a syscall, writes it into pt_regs as kwemu would (x8,
+x0-x5) and returns `KW_EV_SYSCALL`; the syscall runs through the arm64
+table and the next `wasm_native_run()` hands x0 back. The task keeps its
+mm, files, credentials, signals and place in the scheduler.
+
+- The program's memory is the host's, so pointer arguments point into a
+  bounce buffer: 64 pinned anonymous pages mapped into the task at exec,
+  which the host addresses by physical address (`NativeTask.put/get`).
+- The program is the embedder's (`NativeModule.main(task, host)`): it may
+  instantiate any module it holds and translate that module's ABI to
+  arm64 syscalls. The kernel knows only the build-id.
+- Not handled: threads and vfork from a native task (`-ENOSYS`); fork
+  starts the program again in the child (the host tells it so, `parent`);
+  no preemption between syscalls (the slice is charged `KW_ENTRY_COST` per
+  syscall); a wasm trap becomes SIGSEGV or SIGILL; a native task is not
+  part of a snapshot.
+- A kernel without the patch never calls the four imports, so the SDK
+  side is inert there.
+
 ## Two builds: wasm64 and lowered
 
 `vmlinux` uses memory64 and table64. `kernel/build.sh lower` runs it

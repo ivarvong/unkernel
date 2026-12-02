@@ -11,6 +11,7 @@ import type { CpuEndpoint, CpuInit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
 import type { JitStats, KwemuStats } from "./jit.ts";
+import type { NativeOptions, NativeStats } from "./native.ts";
 import type { ProfileOptions, ProfileReport, SamplerHandle, SamplerInit } from "./profile.ts";
 import type { TelemetryOptions, TelemetryStats } from "./telemetry.ts";
 import type { SoundHost, SoundInOption, SoundInStats, SoundOption, SoundState, SoundStats } from "./sound.ts";
@@ -157,6 +158,8 @@ export interface CreateKernelOptions {
 	 * interpreter only.
 	 */
 	jit?: boolean;
+	/** Wasm-native processes (native.ts): programs that run instead of the arm64 code of an ELF, by its build-id. Needs a kernel with kwnative.c. */
+	native?: NativeOptions;
 	/**
 	 * Bundled AOT module, instantiated on the kernel's memory at boot
 	 * (js/core/aot.ts). A kernel built without -Dkwemu-aot ignores it.
@@ -449,6 +452,8 @@ export interface InstanceStats extends KernelStats {
 	net?: NetStats;
 	/** JIT counters, of all CPUs together. */
 	jit: JitStats;
+	/** Wasm-native processes (native.ts): execs, syscalls, live instances, module memory. */
+	native: NativeStats;
 	/** With more than one CPU: the JIT counters per CPU (CPU 0 first). */
 	jitCpus?: JitStats[];
 	/** kwemu's counters, only from a -Dkwemu-stats kernel (`kernel/build.sh stats`); CPU 0's. */
@@ -1073,6 +1078,7 @@ export class KernelInstance implements KernelHandle {
 			compileMs: this.#compileMs,
 			block: { ...k.block.stats },
 			jit: k.jitStatsAll(),
+			native: { ...k.native.stats },
 			jitCpus: k.cpus > 1 ? k.jitStatsPerCpu() : undefined,
 			kwemu: k.jit.kwemuStats(),
 			kwemuCpus: k.cpus > 1 ? k.kwemuStatsPerCpu() : undefined,
@@ -1322,6 +1328,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			jit: opts.jit,
+			native: opts.native,
 			aot: opts.aot,
 			cpus: opts.cpus,
 			spawnCpu: platform.spawnCpu,
