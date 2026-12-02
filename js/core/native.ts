@@ -14,6 +14,10 @@
 //                                                 (it runs the role the parent gave its fork)
 //   wasm_native_run(id, regs) -> KW_EV_*          (JSPI) run until the next syscall
 //   wasm_native_release(id)                       the task exited or exec'd
+//   wasm_native_copy(id, op, k, u, n) -> left     a direct task's uaccess: copy between
+//                                                 kernel memory at k and the program's
+//                                                 memory at u (op 0 from it, 1 to it,
+//                                                 2 zeros to it); the bytes not copied
 //
 // The program runs on a stack of its own (WebAssembly.promising). A syscall
 // from it (its glue calls NativeTask.sys) is handed to the
@@ -24,11 +28,16 @@
 // VFS, page cache, sockets, futexes and /proc serve native and arm64 tasks
 // alike.
 //
-// Pointer arguments point into the task's bounce buffer: pinned anonymous
-// pages in its address space, which this side addresses by physical
-// address (an offset into the kernel's memory). The glue copies between the
-// module's memory and the buffer and translates its ABI's layouts to
-// arm64's.
+// User memory, two ways. A direct program (NativeModule.direct) owns it:
+// the kernel has no address for it and copies through wasm_native_copy()
+// from and to whatever NativeTask.umem returns, usually a module's own
+// memory. Pointer arguments are then addresses in that memory, every
+// syscall takes them as they are, and a module whose libc speaks the
+// kernel's ABI (arm64's numbers and layouts) needs no glue at all.
+// Otherwise pointer arguments point into the task's bounce buffer: pinned
+// anonymous pages in its address space, which this side addresses by
+// physical address (an offset into the kernel's memory), and the glue
+// copies between its module's memory and the buffer.
 //
 // The glue is the caller's: a program is a function of its task that
 // returns the exit code (NativeProgram.main). It may instantiate any
@@ -38,6 +47,9 @@
 
 /** What a fork of a native task runs: the glue's own notion (it starts over from it). */
 export type NativeRole = unknown;
+
+/** kwnative.c KW_NATIVE_DIRECT: a module handle whose program owns its user memory. */
+const DIRECT = 0x10000;
 
 export const KW_EV_SYSCALL = 1;
 export const KW_EV_FAULT = 2;
@@ -53,6 +65,12 @@ export interface NativeModule {
 	name: string;
 	/** GNU build-ids (hex) of the arm64 ELFs this program stands in for. */
 	buildIds: string[];
+	/**
+	 * The program's user memory is its own: it sets task.umem before its
+	 * first syscall, and pointers are addresses in that. No bounce buffer.
+	 * Needs a kernel whose kwnative.c has KW_NATIVE_DIRECT.
+	 */
+	direct?: boolean;
 	/**
 	 * The program: runs on the task (its syscalls through task.sys, its
 	 * memory through the bounce buffer) and resolves with the exit code. It
@@ -71,6 +89,8 @@ export interface NativeOptions {
 	log?: (m: string) => void;
 	/** Log every syscall of native tasks (debugging). */
 	trace?: boolean;
+	/** Time every syscall (NativeStats.kernelMs, moduleMs): two clock reads per syscall. */
+	time?: boolean;
 }
 
 export interface NativeStats {
@@ -127,6 +147,12 @@ export class NativeTask {
 	#tIssue = 0;
 	#tResume = 0;
 	released = false;
+	/**
+	 * A direct program's user memory, address 0 first: the kernel's uaccess
+	 * reads and writes it (wasm_native_copy). Called on every copy, so it
+	 * may return a fresh view after the memory grew.
+	 */
+	umem: (() => Uint8Array) | null = null;
 	/** Called when the kernel drops the instance (exit, exec, the kernel's end). */
 	onRelease?: () => void;
 	log: (m: string) => void;
@@ -199,6 +225,7 @@ export class NativeTask {
 	 * negative: -errno). Never resolves for exit and exit_group.
 	 */
 	trace = false;
+	time = false;
 
 	sys(nr: number, ...a: (number | bigint)[]): Promise<bigint> {
 		if (this.trace) {
@@ -230,9 +257,11 @@ export class NativeTask {
 		for (let i = 0; i < 6; i++) dv.setBigUint64(r + i * 8, p.a[i] ?? 0n, true);
 		dv.setBigUint64(r + 8 * 8, BigInt(p.nr), true);
 		dv.setBigUint64(r + PC_OFF, SYSCALL_PC, true);
-		const now = performance.now();
-		this.#onSyscall(p.nr, 0, this.#tResume ? now - this.#tResume : 0);
-		this.#tIssue = now;
+		if (this.time) {
+			const now = performance.now();
+			this.#onSyscall(p.nr, 0, this.#tResume ? now - this.#tResume : 0);
+			this.#tIssue = now;
+		} else this.#onSyscall(p.nr, 0, 0);
 		return KW_EV_SYSCALL;
 	}
 
@@ -254,8 +283,10 @@ export class NativeTask {
 			}
 			const r = this.#result;
 			this.#result = null;
-			this.#tResume = performance.now();
-			this.#onSyscall(-1, this.#tResume - this.#tIssue, 0);
+			if (this.time) {
+				this.#tResume = performance.now();
+				this.#onSyscall(-1, this.#tResume - this.#tIssue, 0);
+			}
 			r(dv.getBigInt64(regs, true));
 		}
 		if (this.#pending) return this.#issue();
@@ -314,7 +345,7 @@ export class NativeHost {
 		this.#kmem = kmem;
 		this.log = this.#opts.log ?? log;
 		this.#opts.modules.forEach((m, i) => {
-			for (const id of m.buildIds) this.#byId.set(id.toLowerCase(), i + 1);
+			for (const id of m.buildIds) this.#byId.set(id.toLowerCase(), (i + 1) | (m.direct ? DIRECT : 0));
 		});
 	}
 
@@ -361,7 +392,7 @@ export class NativeHost {
 				return h.#byId.get(hex) ?? 0;
 			},
 			wasm_native_start(handle: number, pid: number, uaddr: number | bigint, phys: number | bigint, npages: number | bigint, parent: number): number {
-				const m = h.#opts.modules[handle - 1];
+				const m = h.#opts.modules[(handle & (DIRECT - 1)) - 1];
 				if (!m) return 0;
 				const dv = new DataView(h.#kmem().buffer);
 				const pages: number[] = [];
@@ -379,6 +410,7 @@ export class NativeHost {
 						main: (task) => { task.parent = parent | 0; return () => m.main(task, h); },
 					});
 					t.trace = !!h.#opts.trace;
+					t.time = !!h.#opts.time;
 					h.#tasks.set(id, t);
 					if (t.trace) h.log(`[native] ${m.name}[${pid}]: instance ${id}, bounce 0x${t.uaddr.toString(16)} (${pages.length} pages)`);
 				} catch (e) {
@@ -397,6 +429,18 @@ export class NativeHost {
 				}
 				return t.run(Number(regs));
 			}),
+			wasm_native_copy(id: number, op: number, k: number | bigint, u: number | bigint, n: number): number {
+				const um = h.#tasks.get(id)?.umem?.();
+				if (!um) return n;
+				const ua = Number(u), ka = Number(k), len = ua >= um.length ? 0 : Math.min(n, um.length - ua);
+				if (len) {
+					const km = mem();
+					if (op === 0) km.set(um.subarray(ua, ua + len), ka);
+					else if (op === 1) um.set(km.subarray(ka, ka + len), ua);
+					else um.fill(0, ua, ua + len);
+				}
+				return n - len;
+			},
 			wasm_native_release(id: number): void {
 				const t = h.#tasks.get(id);
 				if (!t) return;

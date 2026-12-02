@@ -435,9 +435,21 @@ x0-x5) and returns `KW_EV_SYSCALL`; the syscall runs through the arm64
 table and the next `wasm_native_run()` hands x0 back. The task keeps its
 mm, files, credentials, signals and place in the scheduler.
 
-- The program's memory is the host's, so pointer arguments point into a
-  bounce buffer: 64 pinned anonymous pages mapped into the task at exec,
-  which the host addresses by physical address (`NativeTask.put/get`).
+- User memory, two ways. A direct program (`NativeModule.direct`, the
+  handle bit `KW_NATIVE_DIRECT`) owns it: `kw_user_addr()` has no kernel
+  address for such a task, so `raw_copy_{from,to}_user()` and
+  `__clear_user()` copy through the host (`wasm_native_copy`, from and to
+  `NativeTask.umem`, usually a module's own memory), and the aligned
+  `get_user()`/`put_user()` fall back to them. Every syscall then takes
+  the program's pointers as they are: a module whose libc speaks the
+  arm64 ABI needs no glue per syscall. Otherwise pointer arguments point
+  into a bounce buffer: 64 pinned anonymous pages mapped into the task at
+  exec, which the host addresses by physical address (`NativeTask.put/get`).
+- An exec from a native task drops the instance in `flush_thread()`, before
+  the new image's stack is written: from there uaccess is the new mm's.
+- A direct task has no futex word the kernel can update in place
+  (`-EFAULT`) and no place for a signal frame: its libc must not install
+  handlers in the kernel.
 - The program is the embedder's (`NativeModule.main(task, host)`): it may
   instantiate any module it holds and translate that module's ABI to
   arm64 syscalls. The kernel knows only the build-id.
