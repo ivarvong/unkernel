@@ -53,6 +53,7 @@ import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
 import { STACK_DROPPED, WasiHost, dropStack, guestNowMs, guestPeekMs, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
+import { NativeHost, type NativeOptions } from "./native.ts";
 
 const IRQ_CONSOLE = 1;
 const IRQ_NET = 2;
@@ -287,6 +288,8 @@ export interface KernelConfig {
 	telemetry?: TelemetryOptions;
 	/** Start the time sampler's thread (Platform.spawnSampler). */
 	spawnSampler?: (init: SamplerInit) => SamplerHandle;
+	/** Wasm-native processes (native.ts): programs that run instead of the arm64 code of an ELF, by its build-id. */
+	native?: NativeOptions;
 }
 
 /** Whether the linker's "target_features" section lists `feature`; undefined in a module without the section. */
@@ -398,6 +401,8 @@ export class Kernel {
 	block: BlockHost;
 	/** kwemu's JIT host (kw_host_jit_* imports); counters in jit.stats. */
 	jit: JitHost;
+	/** Wasm-native processes (native.ts). */
+	native: NativeHost;
 	aot: AotHost | undefined;
 	netRx: Uint8Array[];
 	/** kwfb's host side: where the guest's pixels are, if anywhere. */
@@ -498,6 +503,7 @@ export class Kernel {
 			this.conRing?.close();
 			this.profiler?.stop();
 			this.telemetry?.stop();
+			this.native?.releaseAll();
 			this.result = res;
 			// A snapshot asked for that never reached its consistent point.
 			const w = this.snapshotWaiter;
@@ -526,6 +532,7 @@ export class Kernel {
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
 		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
+		this.native = new NativeHost(opts.native, () => this.memory, this.log);
 		this.aot = opts.aot ? new AotHost(opts.aot) : undefined;
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });
@@ -1288,6 +1295,7 @@ export class Kernel {
 		Object.assign(unkernel, this.bluetooth.imports());
 		Object.assign(unkernel, this.usb.imports());
 		Object.assign(unkernel, this.jit.imports());
+		Object.assign(unkernel, this.native.imports());
 
 		const imports: Record<string, Record<string, unknown>> = {
 			env: { memory: this.memory },

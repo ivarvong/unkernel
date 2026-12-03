@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivar Vong <kernel-wasm@localhost>
+Date: Sun, 29 Nov 2026 22:24:08 +0000
+Subject: [PATCH] wasm: run wasm-native processes
+
+An exec whose ELF carries a GNU build-id for which the host holds a
+precompiled wasm module runs that module instead of interpreting the
+arm64 code. The task keeps the mm load_elf_binary() built, its
+credentials, files and signals; only the step of user_mode_loop() that
+runs user code changes. The host runs the module until its next syscall,
+which it writes into pt_regs as kwemu would (x8, x0-x5), and the syscall
+then runs through the arm64 table as one from kwemu.
+
+The module's memory is its own WebAssembly.Memory in the host. Pointer
+arguments point into a bounce buffer, anonymous memory mapped into the
+task at exec and pinned, which the host addresses by physical address,
+so uaccess and the syscalls stay as they are.
+
+A fork of a native task (not vfork, not a thread) starts a new instance
+of the module, which the host tells it is the parent's child; a wasm
+stack cannot be copied.
+exec from a native task drops the instance.
+---
+ arch/wasm/include/asm/kwnative.h  |  19 +++
+ arch/wasm/include/asm/processor.h |   8 ++
+ arch/wasm/kernel/Makefile         |   1 +
+ arch/wasm/kernel/kwnative.c       | 232 ++++++++++++++++++++++++++++++
+ arch/wasm/kernel/process.c        |  20 +++
+ arch/wasm/kernel/traps.c          |  46 ++++++
+ 6 files changed, 326 insertions(+)
+ create mode 100644 arch/wasm/include/asm/kwnative.h
+ create mode 100644 arch/wasm/kernel/kwnative.c
+
+diff --git a/arch/wasm/include/asm/kwnative.h b/arch/wasm/include/asm/kwnative.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kwnative.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Wasm-native processes (kernel/kwnative.c). */
++
++#ifndef _ASM_WASM_KWNATIVE_H
++#define _ASM_WASM_KWNATIVE_H
++
++struct pt_regs;
++struct task_struct;
++
++/* After an exec (thread.native_check): run the new image as a wasm module? */
++void kw_native_exec(void);
++/* (JSPI) Run current's module until its next syscall: a KW_EV_*. */
++unsigned int kw_native_run(struct pt_regs *regs);
++/* @t's host instance id, or 0. */
++int kw_native_id(struct task_struct *t);
++/* Drop @t's instance, if any (exit, exec). */
++void kw_native_release(struct task_struct *t);
++
++#endif /* _ASM_WASM_KWNATIVE_H */
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -48,6 +48,8 @@ void kw_cpu_relax(void);
+ void kw_cond_resched_poll(void);
+ #define arch_cond_resched_poll kw_cond_resched_poll
+ 
++struct kw_native;
++
+ struct thread_struct {
+ 	int (*fn)(void *);	/* kernel thread entry (until first run) */
+ 	void *fn_arg;
+@@ -57,6 +59,12 @@ struct thread_struct {
+ 	int park_state;		/* KW_PARK_* (asm/park.h) */
+ 	/* Forced telemetry (kwtel.c): shadow call stack, counters. */
+ 	struct kw_tel_task tel;
++	/* Wasm-native process (kwnative.c): its host instance, or NULL. */
++	struct kw_native *native;
++	/* Set by exec: look the new image up at the first entry to user mode. */
++	int native_check;
++	/* A fork of a native task: its parent's instance (the child starts a new one). */
++	int native_parent;
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_KW_PARK) += park.o
+ obj-y += process.o
+ obj-y += prof.o
+ obj-y += kwtel.o
++obj-y += kwnative.o
+ obj-y += ptrace.o
+ obj-y += random.o
+ obj-y += reboot.o
+diff --git a/arch/wasm/kernel/kwnative.c b/arch/wasm/kernel/kwnative.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/kwnative.c
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Wasm-native processes.
++ *
++ * An exec whose ELF carries a GNU build-id for which the host holds a
++ * precompiled wasm module runs that module instead of interpreting the arm64
++ * code. Everything else stays: the task keeps the mm that load_elf_binary()
++ * built (the ELF's mappings, the stack with argv, envp and auxv), its
++ * credentials, files, signals and its place in the scheduler. Only the
++ * "run user code" step of user_mode_loop() changes: instead of kw_run(), the
++ * host runs the module until it makes a syscall, writes the syscall into
++ * pt_regs as kwemu would (x8, x0-x5) and returns KW_EV_SYSCALL; the kernel
++ * runs it through the normal arm64 syscall table and the next
++ * wasm_native_run() hands the result (x0) back.
++ *
++ * The module's memory is its own WebAssembly.Memory in the host, outside
++ * guest RAM, so the kernel never addresses it. Pointer arguments point into
++ * a bounce buffer: anonymous memory mapped into the task at exec and pinned,
++ * whose pages the host reads and writes by physical address (here, the
++ * offset in the kernel's memory). uaccess, the syscalls and their arm64
++ * layouts stay as they are; the host's glue translates the module's ABI to
++ * arm64's and copies through the buffer.
++ *
++ * A native task's state is a wasm stack in the host, which cannot be copied:
++ * its fork (not vfork, not a thread) gets a copy of the mm as usual and
++ * starts a new instance of the module, which the host tells is the child of
++ * the parent's (the glue forks only at points where it can start over). exec
++ * from it drops the instance and loads the new image as usual.
++ */
++
++#include <linux/elf.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <asm/kwnative.h>
++#include <asm/wasm.h>
++
++#define KW_NOTE_GNU_BUILD_ID	3
++#define KW_BUILD_ID_MAX		20
++#define KW_NOTE_MAX		4096
++
++/* 256 KiB: one syscall moves at most this much (the glue splits larger I/O). */
++#define KW_NATIVE_BOUNCE_PAGES	64
++
++struct kw_native {
++	int id;
++	unsigned int npages;
++	unsigned long uaddr;
++	struct page *pages[KW_NATIVE_BOUNCE_PAGES];
++	u64 phys[KW_NATIVE_BOUNCE_PAGES];
++};
++
++/* A module for this build-id: its handle (> 0), or 0. */
++int wasm_native_lookup(const u8 *id, unsigned long len)
++	__unkernel_import(wasm_native_lookup);
++/*
++ * A new instance of @module for current, with its bounce buffer: its id
++ * (> 0), or 0. @parent: current is a fork of that instance's task.
++ */
++int wasm_native_start(int module, int pid, unsigned long uaddr,
++		      const u64 *phys, unsigned long npages, int parent)
++	__unkernel_import(wasm_native_start);
++/* (JSPI) Run instance @id until its next syscall (x8, x0-x5 in *regs): a KW_EV_*. */
++unsigned int wasm_native_run(int id, struct pt_regs *regs)
++	__unkernel_import(wasm_native_run);
++/* The instance's task exited or exec'd: drop it. */
++void wasm_native_release(int id)
++	__unkernel_import(wasm_native_release);
++
++/* The ELF's NT_GNU_BUILD_ID: its length, or 0. */
++static int kw_build_id(struct file *f, u8 *id)
++{
++	Elf64_Ehdr eh;
++	Elf64_Phdr *ph = NULL;
++	u8 *note = NULL;
++	loff_t pos = 0;
++	int i, len = 0;
++
++	if (kernel_read(f, &eh, sizeof(eh), &pos) != sizeof(eh))
++		return 0;
++	if (memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
++	    eh.e_ident[EI_CLASS] != ELFCLASS64 ||
++	    eh.e_phentsize != sizeof(Elf64_Phdr) ||
++	    !eh.e_phnum || eh.e_phnum > 64)
++		return 0;
++	ph = kmalloc_array(eh.e_phnum, sizeof(*ph), GFP_KERNEL);
++	note = kmalloc(KW_NOTE_MAX, GFP_KERNEL);
++	if (!ph || !note)
++		goto out;
++	pos = eh.e_phoff;
++	if (kernel_read(f, ph, eh.e_phnum * sizeof(*ph), &pos) !=
++	    eh.e_phnum * sizeof(*ph))
++		goto out;
++	for (i = 0; i < eh.e_phnum && !len; i++) {
++		size_t sz = ph[i].p_filesz, off = 0;
++
++		if (ph[i].p_type != PT_NOTE || sz < sizeof(Elf64_Nhdr) ||
++		    sz > KW_NOTE_MAX)
++			continue;
++		pos = ph[i].p_offset;
++		if (kernel_read(f, note, sz, &pos) != sz)
++			continue;
++		while (off + sizeof(Elf64_Nhdr) <= sz) {
++			Elf64_Nhdr *n = (Elf64_Nhdr *)(note + off);
++			size_t name = off + sizeof(*n);
++			size_t desc = name + ALIGN(n->n_namesz, 4);
++			size_t next = desc + ALIGN(n->n_descsz, 4);
++
++			if (n->n_namesz > sz || n->n_descsz > sz || next > sz)
++				break;
++			if (n->n_type == KW_NOTE_GNU_BUILD_ID &&
++			    n->n_namesz == 4 && !memcmp(note + name, "GNU", 4) &&
++			    n->n_descsz && n->n_descsz <= KW_BUILD_ID_MAX) {
++				memcpy(id, note + desc, n->n_descsz);
++				len = n->n_descsz;
++				break;
++			}
++			off = next;
++		}
++	}
++out:
++	kfree(note);
++	kfree(ph);
++	return len;
++}
++
++static void kw_native_free(struct kw_native *n)
++{
++	unpin_user_pages(n->pages, n->npages);
++	kfree(n);
++}
++
++/* The bounce buffer in current's (new) mm, pinned. */
++static struct kw_native *kw_native_bounce(void)
++{
++	unsigned long len = KW_NATIVE_BOUNCE_PAGES << PAGE_SHIFT, addr;
++	struct kw_native *n;
++	long got;
++	int i;
++
++	n = kzalloc(sizeof(*n), GFP_KERNEL);
++	if (!n)
++		return NULL;
++	addr = vm_mmap(NULL, 0, len, PROT_READ | PROT_WRITE,
++		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, 0);
++	if (IS_ERR_VALUE(addr))
++		goto fail;
++	got = pin_user_pages_fast(addr, KW_NATIVE_BOUNCE_PAGES,
++				  FOLL_WRITE | FOLL_LONGTERM, n->pages);
++	if (got != KW_NATIVE_BOUNCE_PAGES) {
++		if (got > 0)
++			unpin_user_pages(n->pages, got);
++		vm_munmap(addr, len);
++		goto fail;
++	}
++	n->npages = KW_NATIVE_BOUNCE_PAGES;
++	n->uaddr = addr;
++	for (i = 0; i < KW_NATIVE_BOUNCE_PAGES; i++)
++		n->phys[i] = __pa(page_address(n->pages[i]));
++	return n;
++fail:
++	kfree(n);
++	return NULL;
++}
++
++/*
++ * The first entry to user mode after an exec (start_thread() asked for the
++ * check): is the new image one the host runs natively?
++ */
++void kw_native_exec(void)
++{
++	struct kw_native *n = NULL;
++	struct file *exe;
++	u8 id[KW_BUILD_ID_MAX];
++	int len, module = 0, parent = current->thread.native_parent;
++
++	current->thread.native_check = 0;
++	current->thread.native_parent = 0;
++	exe = get_task_exe_file(current);
++	if (exe) {
++		len = kw_build_id(exe, id);
++		fput(exe);
++		if (len)
++			module = wasm_native_lookup(id, len);
++	}
++	if (module > 0) {
++		n = kw_native_bounce();
++		if (!n)
++			pr_warn_ratelimited("%s[%d]: no bounce buffer for its wasm module, running it as arm64\n",
++					    current->comm, task_pid_nr(current));
++	}
++	if (n) {
++		n->id = wasm_native_start(module, task_pid_nr(current), n->uaddr,
++					  n->phys, n->npages, parent);
++		if (n->id > 0) {
++			current->thread.native = n;
++			return;
++		}
++		vm_munmap(n->uaddr, n->npages << PAGE_SHIFT);
++		kw_native_free(n);
++	}
++	/* A native task's fork has no arm64 state to go on with. */
++	if (parent)
++		force_sig(SIGKILL);
++}
++
++int kw_native_id(struct task_struct *t)
++{
++	return t->thread.native ? t->thread.native->id : 0;
++}
++
++unsigned int kw_native_run(struct pt_regs *regs)
++{
++	return wasm_native_run(current->thread.native->id, regs);
++}
++
++/* exit_thread(), or start_thread() of an exec that replaced a native image. */
++void kw_native_release(struct task_struct *t)
++{
++	struct kw_native *n = t->thread.native;
++
++	if (!n)
++		return;
++	t->thread.native = NULL;
++	wasm_native_release(n->id);
++	kw_native_free(n);
++}
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -24,6 +24,7 @@
+ #include <asm/entry.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
++#include <asm/kwnative.h>
+ #include <asm/kwtel.h>
+ #include <asm/park.h>
+ #include <asm/wasm.h>
+@@ -421,12 +422,27 @@ void flush_thread(void)
+ void exit_thread(struct task_struct *tsk)
+ {
+ 	kw_tel_exit(tsk);
++	kw_native_release(tsk);
+ }
+ 
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ {
+ 	struct pt_regs *childregs = task_pt_regs(p);
+ 
++	p->thread.native = NULL;
++	p->thread.native_check = 0;
++	p->thread.native_parent = 0;
++	/*
++	 * A native task's user state is a wasm stack in the host, which cannot
++	 * be copied: its fork starts a new instance of the same module, which
++	 * the host tells it is the child (kwnative.c). No threads, no vfork.
++	 */
++	if (unlikely(current->thread.native) && !args->fn) {
++		if (args->flags & (CLONE_VM | CLONE_THREAD))
++			return -ENOSYS;
++		p->thread.native_check = 1;
++		p->thread.native_parent = kw_native_id(current);
++	}
+ 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
+ 	kw_tel_copy(p, args);
+ 
+@@ -478,6 +494,10 @@ void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
+ 	regs->user.pc = pc;
+ 	regs->user.sp = sp;
+ 	regs->kernel = 0;
++	/* An exec from a native image drops its instance; is the new one native? */
++	kw_native_release(current);
++	current->thread.native_check = 1;
++	current->thread.native_parent = 0;
+ 	if (unlikely(kw_tel_active()))
+ 		kw_tel_exec();
+ }
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -17,6 +17,7 @@
+ #include <asm/irq.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
++#include <asm/kwnative.h>
+ #include <asm/kwprof.h>
+ #include <asm/kwtel.h>
+ #include <asm/park.h>
+@@ -155,6 +156,43 @@ static void do_user_interrupt(struct pt_regs *regs)
+ 	}
+ }
+ 
++/*
++ * One step of a native task: the module runs until its next syscall, which
++ * then runs as one from kwemu. The module does not poll interrupts; as
++ * kwemu's, its steps are charged KW_ENTRY_COST of the slice, and pending host
++ * interrupts and the slice's end (the timer, the host yield) are taken
++ * between steps. Not after every step: that reads the clock, and the guest
++ * clock steps forward on every read (wasi.ts, vclock).
++ */
++static void native_user_mode(struct pt_regs *regs)
++{
++	struct kw_cpu *cpu = wasm_kw_cpu;
++	unsigned int ev;
++
++	local_irq_enable();
++	ev = kw_native_run(regs);
++	local_irq_disable();
++
++	switch (ev) {
++	case KW_EV_SYSCALL:
++		do_syscall(regs);
++		break;
++	case KW_EV_FAULT:
++		/* A wasm trap out of bounds of its memory. */
++		do_user_trap(regs, SIGSEGV, SEGV_MAPERR, 0);
++		break;
++	default:
++		/* Any other wasm trap (unreachable, a bad indirect call, ...). */
++		do_user_trap(regs, SIGILL, ILL_ILLTRP, 0);
++		break;
++	}
++	cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
++	if (IS_ENABLED(CONFIG_SMP) || READ_ONCE(wasm_host_irqs) || !cpu->budget) {
++		do_user_interrupt(regs);
++		cpu->budget = KW_SLICE;
++	}
++}
++
+ void __noreturn user_mode_loop(struct pt_regs *regs)
+ {
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+@@ -173,6 +211,14 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		if (unlikely(READ_ONCE(kw_park_users)))
+ 			kw_park_user();
+ 
++		/* Wasm-native processes (kwnative.c): the host runs the module. */
++		if (unlikely(current->thread.native_check))
++			kw_native_exec();
++		if (unlikely(current->thread.native)) {
++			native_user_mode(regs);
++			continue;
++		}
++
+ 		/*
+ 		 * Each entry to user mode is an exception return, and on arm64
+ 		 * ERET clears the local exclusive monitor (qemu-user does the

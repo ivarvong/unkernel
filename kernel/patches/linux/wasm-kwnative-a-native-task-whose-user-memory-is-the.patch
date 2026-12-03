@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivar Vong <kernel-wasm@localhost>
+Date: Wed, 2 Dec 2026 19:51:05 +0000
+Subject: [PATCH] wasm: kwnative, a native task whose user memory is the host's
+
+A module handle with KW_NATIVE_DIRECT: the program's pointers are
+addresses in the host's memory for it (a wasm module's own memory), not
+in the task's mm. kw_user_addr() has no kernel address for such a task,
+so raw_copy_{from,to}_user() and __clear_user() copy through the host
+(wasm_native_copy), and the aligned get_user()/put_user() fall back to
+them. Every syscall then takes the program's pointers as they are; there
+is no bounce buffer and nothing to translate per syscall.
+
+Not covered: the futex operations on a user word (-EFAULT), signal
+frames (the handler's frame would be written at the ELF's stack
+pointer), and whatever needs the pages themselves (GUP).
+---
+ arch/wasm/include/asm/kwnative.h | 11 ++++++
+ arch/wasm/include/asm/uaccess.h  |  5 +--
+ arch/wasm/kernel/kwnative.c      | 62 ++++++++++++++++++++++++++++++--
+ arch/wasm/kernel/process.c       |  6 ++++
+ arch/wasm/mm/fault.c             | 10 ++++++
+ 5 files changed, 90 insertions(+), 4 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kwnative.h b/arch/wasm/include/asm/kwnative.h
+--- a/arch/wasm/include/asm/kwnative.h
++++ b/arch/wasm/include/asm/kwnative.h
+@@ -4,6 +4,8 @@
+ #ifndef _ASM_WASM_KWNATIVE_H
+ #define _ASM_WASM_KWNATIVE_H
+ 
++#include <linux/types.h>
++
+ struct pt_regs;
+ struct task_struct;
+ 
+@@ -13,6 +15,15 @@ void kw_native_exec(void);
+ unsigned int kw_native_run(struct pt_regs *regs);
+ /* @t's host instance id, or 0. */
+ int kw_native_id(struct task_struct *t);
++/*
++ * A native task whose user memory is the host's (a module's own memory): the
++ * kernel has no address for it, and uaccess copies through the host.
++ */
++bool kw_native_direct(void);
++/* Copy @n bytes from current's host memory at @from: bytes not copied. */
++unsigned long kw_native_from_user(void *to, unsigned long from, unsigned long n);
++/* Copy @n bytes to current's host memory at @to (zeros with a NULL @from): bytes not copied. */
++unsigned long kw_native_to_user(unsigned long to, const void *from, unsigned long n);
+ /* Drop @t's instance, if any (exit, exec). */
+ void kw_native_release(struct task_struct *t);
+ 
+diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
+--- a/arch/wasm/include/asm/uaccess.h
++++ b/arch/wasm/include/asm/uaccess.h
+@@ -42,8 +42,9 @@ static inline int __get_user_fn(size_t size, const void __user *from, void *to)
+ 	if (likely(!((unsigned long)from & (size - 1)))) {
+ 		const void *p = kw_user_addr(from, size, false);
+ 
++		/* No kernel address: a fault, or a native task's own memory. */
+ 		if (unlikely(!p))
+-			return -EFAULT;
++			return raw_copy_from_user(to, from, size) ? -EFAULT : 0;
+ 		switch (size) {
+ 		case 1:
+ 			*(u8 *)to = READ_ONCE(*(const u8 *)p);
+@@ -69,7 +70,7 @@ static inline int __put_user_fn(size_t size, void __user *to, void *from)
+ 		void *p = kw_user_addr(to, size, true);
+ 
+ 		if (unlikely(!p))
+-			return -EFAULT;
++			return raw_copy_to_user(to, from, size) ? -EFAULT : 0;
+ 		switch (size) {
+ 		case 1:
+ 			WRITE_ONCE(*(u8 *)p, *(const u8 *)from);
+diff --git a/arch/wasm/kernel/kwnative.c b/arch/wasm/kernel/kwnative.c
+--- a/arch/wasm/kernel/kwnative.c
++++ b/arch/wasm/kernel/kwnative.c
+@@ -47,8 +47,16 @@
+ /* 256 KiB: one syscall moves at most this much (the glue splits larger I/O). */
+ #define KW_NATIVE_BOUNCE_PAGES	64
+ 
++/*
++ * A module handle with this bit: the program's user memory is the host's
++ * (kw_native_direct()). Pointer arguments are addresses in that memory, and
++ * uaccess copies through wasm_native_copy(); there is no bounce buffer.
++ */
++#define KW_NATIVE_DIRECT	0x10000
++
+ struct kw_native {
+ 	int id;
++	bool direct;
+ 	unsigned int npages;
+ 	unsigned long uaddr;
+ 	struct page *pages[KW_NATIVE_BOUNCE_PAGES];
+@@ -71,6 +79,50 @@ unsigned int wasm_native_run(int id, struct pt_regs *regs)
+ /* The instance's task exited or exec'd: drop it. */
+ void wasm_native_release(int id)
+ 	__unkernel_import(wasm_native_release);
++/*
++ * Copy between kernel memory at @k and the memory of instance @id at @u:
++ * @op 0 from the instance, 1 to it, 2 zeros to it. Returns the bytes not
++ * copied (the tail outside the instance's memory).
++ */
++unsigned int wasm_native_copy(int id, int op, void *k, unsigned long u,
++			      unsigned int n)
++	__unkernel_import(wasm_native_copy);
++
++bool kw_native_direct(void)
++{
++	struct kw_native *n = current->thread.native;
++
++	return n && n->direct;
++}
++
++static unsigned long kw_native_copy(int op, void *k, unsigned long u,
++				    unsigned long n)
++{
++	int id = current->thread.native->id;
++
++	while (n) {
++		unsigned int len = min_t(unsigned long, n, 1U << 30);
++		unsigned int left = wasm_native_copy(id, op, k, u, len);
++
++		n -= len - left;
++		if (left)
++			break;
++		if (k)
++			k += len;
++		u += len;
++	}
++	return n;
++}
++
++unsigned long kw_native_from_user(void *to, unsigned long from, unsigned long n)
++{
++	return kw_native_copy(0, to, from, n);
++}
++
++unsigned long kw_native_to_user(unsigned long to, const void *from, unsigned long n)
++{
++	return kw_native_copy(from ? 1 : 2, (void *)from, to, n);
++}
+ 
+ /* The ELF's NT_GNU_BUILD_ID: its length, or 0. */
+ static int kw_build_id(struct file *f, u8 *id)
+@@ -188,7 +240,12 @@ void kw_native_exec(void)
+ 		if (len)
+ 			module = wasm_native_lookup(id, len);
+ 	}
+-	if (module > 0) {
++	if (module > 0 && (module & KW_NATIVE_DIRECT)) {
++		n = kzalloc(sizeof(*n), GFP_KERNEL);
++		if (n)
++			n->direct = true;
++		module &= ~KW_NATIVE_DIRECT;
++	} else if (module > 0) {
+ 		n = kw_native_bounce();
+ 		if (!n)
+ 			pr_warn_ratelimited("%s[%d]: no bounce buffer for its wasm module, running it as arm64\n",
+@@ -201,7 +258,8 @@ void kw_native_exec(void)
+ 			current->thread.native = n;
+ 			return;
+ 		}
+-		vm_munmap(n->uaddr, n->npages << PAGE_SHIFT);
++		if (n->npages)
++			vm_munmap(n->uaddr, n->npages << PAGE_SHIFT);
+ 		kw_native_free(n);
+ 	}
+ 	/* A native task's fork has no arm64 state to go on with. */
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -415,6 +415,12 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 
+ void flush_thread(void)
+ {
++	/*
++	 * An exec from a native image, past the point of no return: drop the
++	 * instance here, before the new image's stack is written. For a task
++	 * whose user memory was the host's, uaccess is the new mm's from now on.
++	 */
++	kw_native_release(current);
+ 	if (unlikely(kw_tel_active()))
+ 		kw_tel_exec_reset();
+ }
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -17,6 +17,7 @@
+ #include <asm/entry.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
++#include <asm/kwnative.h>
+ #include <asm/pgtable.h>
+ #include <asm/tlbflush.h>
+ 
+@@ -239,6 +240,9 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
+ 	 */
+ 	if (!mm || addr >= TASK_SIZE || TASK_SIZE - addr < len)
+ 		return NULL;
++	/* The host's memory has no kernel address: callers copy instead. */
++	if (unlikely(kw_native_direct()))
++		return NULL;
+ 
+ 	for (;;) {
+ 		pte_t *ptep = kw_walk(mm, addr);
+@@ -294,6 +298,8 @@ unsigned long raw_copy_from_user(void *to, const void __user *from,
+ {
+ 	unsigned long addr = (unsigned long)from;
+ 
++	if (unlikely(kw_native_direct()))
++		return kw_native_from_user(to, addr, n);
+ 	while (n) {
+ 		unsigned long len = chunk_len(addr, n);
+ 		void *p = kw_user_addr((void __user *)addr, len, false);
+@@ -314,6 +320,8 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
+ {
+ 	unsigned long addr = (unsigned long)to;
+ 
++	if (unlikely(kw_native_direct()))
++		return kw_native_to_user(addr, from, n);
+ 	while (n) {
+ 		unsigned long len = chunk_len(addr, n);
+ 		void *p = kw_user_addr((void __user *)addr, len, true);
+@@ -333,6 +341,8 @@ unsigned long __clear_user(void __user *to, unsigned long n)
+ {
+ 	unsigned long addr = (unsigned long)to;
+ 
++	if (unlikely(kw_native_direct()))
++		return n ? kw_native_to_user(addr, NULL, n) : 0;
+ 	while (n) {
+ 		unsigned long len = chunk_len(addr, n);
+ 		void *p = kw_user_addr((void __user *)addr, len, true);

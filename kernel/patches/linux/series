@@ -38,3 +38,5 @@ wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
 wasm-kwtel-forced-telemetry-for-the-host.patch
 wasm-kwtel-payload-heads-of-socket-I-O-and-paths-of-.patch
 wasm-add-kw_defconfig.patch
+wasm-run-wasm-native-processes.patch
+wasm-kwnative-a-native-task-whose-user-memory-is-the.patch
